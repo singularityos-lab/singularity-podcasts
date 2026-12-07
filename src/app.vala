@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Podcasts {
 
@@ -423,15 +423,15 @@ namespace Singularity.Apps.Podcasts {
             pending_playback = model;
         }
 
-        public string window_kind (Gtk.Window w) {
+        public string window_kind (Sit.Window w) {
             return (w is PodcastsWindow) ? "podcasts" : "";
         }
 
-        public Variant save_window (Gtk.Window w) {
+        public Variant save_window (Sit.Window w) {
             return ((PodcastsWindow) w).save_migration ();
         }
 
-        public async Gtk.Window? rebuild_window (string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window (string kind, Variant data) throws Error {
             if (kind != "podcasts") return null;
             foreach (var old in get_windows ().copy ()) {
                 if (old is PodcastsWindow) old.destroy ();
