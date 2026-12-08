@@ -68,7 +68,7 @@ namespace SingularityPodcastsWidget {
             list.vexpand = true;
             append (list);
 
-            empty = new Gtk.Label (_("New episodes of your shows appear here."));
+            empty = new Gtk.Label (_("No new episodes."));
             empty.add_css_class ("dim-label");
             empty.wrap = true;
             empty.justify = Justification.CENTER;

@@ -53,10 +53,10 @@ namespace Singularity.Apps.Podcasts {
 
         public static Error friendly (Error e) {
             if (e is IOError.CANCELLED) return e;
-            if (!NetworkMonitor.get_default ().network_available) return new IOError.NETWORK_UNREACHABLE (_("You are offline. Connect to the internet and try again."));
-            if (e is ResolverError) return new IOError.HOST_NOT_FOUND (_("The server could not be found. Check the address and your connection."));
-            if (e is IOError.TIMED_OUT) return new IOError.TIMED_OUT (_("The server took too long to answer."));
-            if (e is IOError.CONNECTION_REFUSED || e is IOError.NETWORK_UNREACHABLE || e is IOError.HOST_UNREACHABLE) return new IOError.FAILED (_("The server could not be reached."));
+            if (!NetworkMonitor.get_default ().network_available) return new IOError.NETWORK_UNREACHABLE (_("Offline."));
+            if (e is ResolverError) return new IOError.HOST_NOT_FOUND (_("Server not found. Check the address and your connection."));
+            if (e is IOError.TIMED_OUT) return new IOError.TIMED_OUT (_("The server timed out."));
+            if (e is IOError.CONNECTION_REFUSED || e is IOError.NETWORK_UNREACHABLE || e is IOError.HOST_UNREACHABLE) return new IOError.FAILED (_("Couldn't reach the server."));
             if (e is TlsError) return new IOError.FAILED (_("The secure connection to the server failed."));
             return e;
         }
@@ -65,16 +65,16 @@ namespace Singularity.Apps.Podcasts {
             final_url = url;
             Soup.Message? msg = null;
             if (Uri.peek_scheme (url) == "http" || Uri.peek_scheme (url) == "https") msg = new Soup.Message ("GET", url);
-            if (msg == null) throw new IOError.INVALID_ARGUMENT (_("This is not a valid web address."));
+            if (msg == null) throw new IOError.INVALID_ARGUMENT (_("Invalid web address."));
             Bytes bytes;
             try {
                 bytes = yield read_bounded (get (), msg, 64 * 1024 * 1024, Priority.DEFAULT, cancel);
             } catch (Error e) {
                 throw friendly (e);
             }
-            if (msg.status_code == 404 || msg.status_code == 410) throw new IOError.NOT_FOUND (_("Nothing was found at this address (HTTP %u).").printf (msg.status_code));
+            if (msg.status_code == 404 || msg.status_code == 410) throw new IOError.NOT_FOUND (_("Nothing at this address (HTTP %u).").printf (msg.status_code));
             if (msg.status_code == 401 || msg.status_code == 403) throw new IOError.PERMISSION_DENIED (_("The server refused access (HTTP %u).").printf (msg.status_code));
-            if (msg.status_code < 200 || msg.status_code >= 300) throw new IOError.FAILED (_("The server answered with an error (HTTP %u).").printf (msg.status_code));
+            if (msg.status_code < 200 || msg.status_code >= 300) throw new IOError.FAILED (_("Server error (HTTP %u).").printf (msg.status_code));
             var uri = msg.get_uri ();
             if (uri != null) final_url = uri.to_string ();
             return bytes;
@@ -124,7 +124,7 @@ namespace Singularity.Apps.Podcasts {
             try {
                 parser.load_from_data ((string) bytes.get_data (), (ssize_t) bytes.get_size ());
             } catch (Error e) {
-                throw new IOError.FAILED (_("The search service sent an unexpected answer."));
+                throw new IOError.FAILED (_("Unexpected reply from the search service."));
             }
             return ITunes.parse (parser.get_root ());
         }

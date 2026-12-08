@@ -120,7 +120,7 @@ namespace Singularity.Apps.Podcasts {
                         break;
                 }
                 bin.add (e);
-                if (last != null && !last.link (e)) throw new IOError.FAILED (_("The audio effects could not be connected."));
+                if (last != null && !last.link (e)) throw new IOError.FAILED (_("Couldn't connect the audio effects."));
                 if (first == null) first = e;
                 last = e;
             }

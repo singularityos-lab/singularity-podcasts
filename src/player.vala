@@ -146,7 +146,7 @@ namespace Singularity.Apps.Podcasts {
             want_playing = resume;
             if (uri != null) playbin.set ("uri", uri);
             state = PlayState.LOADING;
-            if (playbin.set_state (Gst.State.PAUSED) == Gst.StateChangeReturn.FAILURE) fail (_("The episode could not be opened."));
+            if (playbin.set_state (Gst.State.PAUSED) == Gst.StateChangeReturn.FAILURE) fail (_("Couldn't open the episode."));
         }
 
         public void shutdown () {
@@ -159,7 +159,7 @@ namespace Singularity.Apps.Podcasts {
 
         public void open (Episode e, string uri, bool autoplay = true) {
             if (playbin == null) {
-                failed (_("Audio playback is not available. The GStreamer playbin element is missing."));
+                failed (_("No audio playback: the GStreamer playbin element is missing."));
                 return;
             }
             playbin.set_state (Gst.State.NULL);
@@ -173,7 +173,7 @@ namespace Singularity.Apps.Podcasts {
             want_playing = autoplay;
             playbin.set ("uri", uri);
             state = PlayState.LOADING;
-            if (playbin.set_state (Gst.State.PAUSED) == Gst.StateChangeReturn.FAILURE) fail (_("The episode could not be opened."));
+            if (playbin.set_state (Gst.State.PAUSED) == Gst.StateChangeReturn.FAILURE) fail (_("Couldn't open the episode."));
         }
 
         public void play () {
@@ -349,8 +349,8 @@ namespace Singularity.Apps.Podcasts {
                     msg.parse_error (out err, out debug);
                     string text = err.message;
                     if (err is Gst.ResourceError) {
-                        if (!NetworkMonitor.get_default ().network_available) text = _("You are offline. Download episodes to listen without a connection.");
-                        else text = _("The episode could not be loaded: %s").printf (err.message);
+                        if (!NetworkMonitor.get_default ().network_available) text = _("Offline. Downloaded episodes still play.");
+                        else text = _("Can't load the episode: %s").printf (err.message);
                     } else if (err is Gst.StreamError || err is Gst.CoreError) {
                         text = _("This episode cannot be played: %s").printf (err.message);
                     }

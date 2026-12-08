@@ -193,7 +193,7 @@ namespace Singularity.Apps.Podcasts {
             add_action (settings_action);
             about_name = _("Podcasts");
             about_version = "0.1.0";
-            about_description = _("Follow shows, listen to new episodes and pick up where you left off.");
+            about_description = _("Follow shows and resume where you stopped.");
             about_website = "https://github.com/singularityos-lab/singularity-desktop";
             about_license = _("GNU General Public License, version 3 only");
             about_credits = _("Directory search by the Apple Podcasts directory");
