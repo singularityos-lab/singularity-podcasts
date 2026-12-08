@@ -192,7 +192,7 @@ namespace Singularity.Apps.Podcasts {
         public Show parse (string data, string feed_url) throws FeedError {
             if (data.strip () == "") throw new FeedError.INVALID (_("The feed is empty."));
             Xml.Doc* doc = Xml.Parser.read_memory (data, data.length, feed_url, null, Xml.ParserOption.NONET | Xml.ParserOption.RECOVER | Xml.ParserOption.NOERROR | Xml.ParserOption.NOWARNING | Xml.ParserOption.NOCDATA);
-            if (doc == null) throw new FeedError.INVALID (_("The feed could not be read."));
+            if (doc == null) throw new FeedError.INVALID (_("Couldn't read the feed."));
             Xml.Node* root = doc->get_root_element ();
             Show? show = null;
             if (root != null && root->name == "rss") {

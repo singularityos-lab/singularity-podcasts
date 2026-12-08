@@ -84,7 +84,7 @@ namespace Singularity.Apps.Podcasts {
                 } catch (Error err) {
                     throw Net.friendly (err);
                 }
-                if (msg.status_code < 200 || msg.status_code >= 300) throw new IOError.FAILED (_("The server answered with an error (HTTP %u).").printf (msg.status_code));
+                if (msg.status_code < 200 || msg.status_code >= 300) throw new IOError.FAILED (_("Server error (HTTP %u).").printf (msg.status_code));
                 int64 total = msg.response_headers.get_content_length ();
                 if (total <= 0) total = e.size;
                 var output = yield part.replace_async (null, false, FileCreateFlags.PRIVATE, Priority.LOW, cancel);
@@ -104,7 +104,7 @@ namespace Singularity.Apps.Podcasts {
                 }
                 yield output.close_async (Priority.LOW, cancel);
                 yield input.close_async (Priority.LOW, null);
-                if (done == 0) throw new IOError.FAILED (_("The server sent an empty file."));
+                if (done == 0) throw new IOError.FAILED (_("The server returned an empty file."));
                 yield part.move_async (File.new_for_path (target), FileCopyFlags.OVERWRITE, Priority.LOW, cancel, null);
                 if (library.find_show (e.show_url) == null) {
                     FileUtils.remove (target);

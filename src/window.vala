@@ -466,7 +466,7 @@ namespace Singularity.Apps.Podcasts {
             player.notify["episode"].connect (() => on_player_state ());
             player.tick.connect (() => on_tick ());
             player.finished.connect ((e) => on_finished (e));
-            player.failed.connect ((m) => show_error (_("Could Not Play the Episode"), m));
+            player.failed.connect ((m) => show_error (_("Can't Play the Episode"), m));
             downloads.progress_changed.connect (() => update_rows ());
             downloads.finished.connect ((e, err) => {
                 if (err != null) show_toast (_("Download failed: %s").printf (err));
@@ -495,7 +495,7 @@ namespace Singularity.Apps.Podcasts {
             var wp = new WelcomePage ();
             wp.app_icon_name = "dev.sinty.podcasts";
             wp.title = _("Podcasts");
-            wp.subtitle = _("Follow shows, listen to new episodes and pick up where you left off");
+            wp.subtitle = _("Follow shows and resume where you stopped");
             wp.add_action ("audio-x-generic", _("Add Podcast"), _("Search the directory or enter a feed address"), () => add_podcast ());
             wp.add_action ("folder-download", _("Import Subscriptions"), _("Bring your shows from another app with an OPML file"), () => import_opml ());
             return wp;
@@ -615,7 +615,7 @@ namespace Singularity.Apps.Podcasts {
             idle.is_section = true;
             idle.app_icon_name = "dev.sinty.podcasts";
             idle.title = _("Find New Podcasts");
-            idle.subtitle = _("Type a name, a topic or a host in the search field and press Enter.");
+            idle.subtitle = _("Search by name, topic or host.");
             idle.add_action ("system-search", _("Search the Directory"), _("Look up shows by name, topic or host"), () => search.grab_focus_entry ());
             idle.add_action ("audio-x-generic", _("Add by Address"), _("Follow a show with its feed address"), () => add_podcast ());
             idle.add_action ("folder-download", _("Import Subscriptions"), _("Bring your shows from another app with an OPML file"), () => import_opml ());
@@ -950,7 +950,7 @@ namespace Singularity.Apps.Podcasts {
                 shown++;
             }
             if (total == 0) {
-                var none = new Label (query != "" ? _("No episodes match your search.") : _("This show has no episodes yet."));
+                var none = new Label (query != "" ? _("No matching episodes.") : _("No episodes yet."));
                 none.add_css_class ("dim-label");
                 none.margin_top = 12;
                 show_box.append (none);
@@ -987,7 +987,7 @@ namespace Singularity.Apps.Podcasts {
                     list_hint.label = _("Episodes you started and have not finished");
                     items = library.in_progress ();
                     empty_title = _("Nothing in Progress");
-                    empty_text = _("Episodes you start listening to appear here, so you can continue later.");
+                    empty_text = _("No episodes in progress.");
                     break;
                 case "downloads":
                     list_title.label = _("Downloads");
@@ -995,14 +995,14 @@ namespace Singularity.Apps.Podcasts {
                     items = library.downloaded ();
                     foreach (var s in library.shows) foreach (var e in s.episodes) if (downloads.is_active (e) && !items.contains (e)) items.insert (0, e);
                     empty_title = _("No Downloads");
-                    empty_text = _("Download episodes from their menu to listen when you are offline.");
+                    empty_text = _("No downloaded episodes.");
                     break;
                 default:
                     list_title.label = _("New Episodes");
                     list_hint.label = _("The latest episodes of all your shows");
                     items = library.latest (400);
                     empty_title = _("No Episodes Yet");
-                    empty_text = _("New episodes of your shows appear here after a refresh.");
+                    empty_text = _("No new episodes.");
                     break;
             }
             int shown = 0, total = 0;
@@ -1037,7 +1037,7 @@ namespace Singularity.Apps.Podcasts {
             var page = new StatusPage ();
             page.icon_name = "system-search";
             page.title = _("No Results");
-            page.description = _("No episodes match your search.");
+            page.description = _("No matching episodes.");
             page.vexpand = true;
             var clear = new Button.with_label (_("Clear Search"));
             clear.add_css_class ("pill");
@@ -1278,7 +1278,7 @@ namespace Singularity.Apps.Podcasts {
                     var note = Singularity.Notes.NotePicker.add.end (res);
                     show_toast (note.created ? _("Moment added to a new note") : _("Moment added to %s").printf (note.title));
                 } catch (Error err) {
-                    show_error (_("Could Not Add the Moment"), err.message);
+                    show_error (_("Can't Add the Moment"), err.message);
                 }
             });
         }
@@ -1286,7 +1286,7 @@ namespace Singularity.Apps.Podcasts {
         public void open_moment (string show_url, string key, int seconds) {
             var e = library.find_episode (show_url, key);
             if (e == null) {
-                show_toast (_("This episode is no longer in your library"));
+                show_toast (_("Episode removed from the library"));
                 return;
             }
             if (player.episode == e) {
@@ -1317,7 +1317,7 @@ namespace Singularity.Apps.Podcasts {
                 }
             } else {
                 if (!NetworkMonitor.get_default ().network_available) {
-                    show_error (_("You Are Offline"), _("Connect to the internet to stream this episode, or download episodes to listen without a connection."));
+                    show_error (_("You Are Offline"), _("Offline. Download episodes to play them without a connection."));
                     return;
                 }
                 uri = e.audio_url;
@@ -1344,7 +1344,7 @@ namespace Singularity.Apps.Podcasts {
 
         private void start_download (Episode e) {
             if (!NetworkMonitor.get_default ().network_available) {
-                show_error (_("You Are Offline"), _("Connect to the internet to download episodes."));
+                show_error (_("You Are Offline"), _("Offline."));
                 return;
             }
             downloads.start (e);
@@ -1519,7 +1519,7 @@ namespace Singularity.Apps.Podcasts {
 
         private void confirm_unsubscribe (Show s) {
             var dlg = new ConfirmDialog (app, _("Unsubscribe from %s?").printf (s.title), null,
-                _("The show, its listening progress and its downloaded episodes are removed."), _("Unsubscribe"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                _("Removes the show, its progress and its downloads."), _("Unsubscribe"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.response.connect ((r) => {
@@ -1590,7 +1590,7 @@ namespace Singularity.Apps.Podcasts {
             Widget? c;
             while ((c = discover_list.get_first_child ()) != null) discover_list.remove (c);
             if (results.size == 0) {
-                discover_state (_("No Podcasts Found"), _("Nothing matches “%s”. Try other words, or add the show with its feed address.").printf (term), false, "add");
+                discover_state (_("No Podcasts Found"), _("Nothing matches “%s”. Add the show by its feed address instead.").printf (term), false, "add");
                 return;
             }
             foreach (var r in results) {
@@ -1653,7 +1653,7 @@ namespace Singularity.Apps.Podcasts {
         }
 
         public void add_podcast () {
-            var dlg = new ConfirmDialog (app, _("Add Podcast"), null, _("Enter the address of a podcast feed, or the name of a show to search for it."), _("Add"), ConfirmDialog.ActionStyle.SUGGESTED);
+            var dlg = new ConfirmDialog (app, _("Add Podcast"), null, _("A feed address or a show name."), _("Add"), ConfirmDialog.ActionStyle.SUGGESTED);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.set_default_size (440, 0);
@@ -1717,7 +1717,7 @@ namespace Singularity.Apps.Podcasts {
                 else refresh_discover_buttons ();
             } catch (Error e) {
                 hide_toast ();
-                show_error (_("Could Not Add the Podcast"), e.message);
+                show_error (_("Can't Add the Podcast"), e.message);
             }
         }
 
@@ -1738,7 +1738,7 @@ namespace Singularity.Apps.Podcasts {
         public async void refresh_all (bool quiet) {
             if (refreshing || library.shows.size == 0) return;
             if (!NetworkMonitor.get_default ().network_available) {
-                if (!quiet) show_error (_("You Are Offline"), _("Connect to the internet to look for new episodes."));
+                if (!quiet) show_error (_("You Are Offline"), _("Offline."));
                 return;
             }
             refreshing = true;
@@ -1770,7 +1770,7 @@ namespace Singularity.Apps.Podcasts {
             } else if (refresh_added > 0) {
                 show_toast (ngettext ("%d new episode", "%d new episodes", refresh_added).printf (refresh_added));
             } else if (!quiet) {
-                show_toast (refresh_failed > 0 ? ngettext ("%d show could not be refreshed", "%d shows could not be refreshed", refresh_failed).printf (refresh_failed) : _("Everything is up to date"));
+                show_toast (refresh_failed > 0 ? ngettext ("%d show could not be refreshed", "%d shows failed to refresh", refresh_failed).printf (refresh_failed) : _("Everything is up to date"));
             }
         }
 
@@ -1821,11 +1821,11 @@ namespace Singularity.Apps.Podcasts {
             var todo = new Gee.ArrayList<Outline> ();
             foreach (var o in outlines) if (library.find_show (o.feed_url) == null) todo.add (o);
             if (todo.size == 0) {
-                show_error (_("Nothing to Import"), outlines.size == 0 ? _("The file does not contain any podcast feeds.") : _("You are already subscribed to every show in this file."));
+                show_error (_("Nothing to Import"), outlines.size == 0 ? _("The file does not contain any podcast feeds.") : _("Already subscribed to every show in this file."));
                 return;
             }
             if (!NetworkMonitor.get_default ().network_available) {
-                show_error (_("You Are Offline"), _("Connect to the internet to import your subscriptions."));
+                show_error (_("You Are Offline"), _("Offline."));
                 return;
             }
             int done = 0, added = 0;
@@ -1846,7 +1846,7 @@ namespace Singularity.Apps.Podcasts {
             hide_toast ();
             if (failed.length > 0) {
                 show_error (ngettext ("%d Show Imported", "%d Shows Imported", added).printf (added),
-                    _("These shows could not be added:\n%s").printf (string.joinv ("\n", failed)));
+                    _("Couldn't add these shows:\n%s").printf (string.joinv ("\n", failed)));
             } else {
                 show_toast (ngettext ("%d show imported", "%d shows imported", added).printf (added));
             }
@@ -2174,7 +2174,7 @@ namespace Singularity.Apps.Podcasts {
             empty.is_section = true;
             empty.app_icon_name = "dev.sinty.podcasts";
             empty.title = _("Nothing Up Next");
-            empty.subtitle = _("Choose Add to Up Next or Play Next in an episode menu to line up what you want to hear.");
+            empty.subtitle = _("Queue episodes with Add to Up Next or Play Next.");
             empty.vexpand = true;
             empty.add_action ("document-open-recent", _("New Episodes"), _("Pick the latest episodes of your shows"), () => go ("new"));
             empty.add_action ("folder-music", _("Your Shows"), _("Browse the shows you follow"), () => go ("shows"));
@@ -2245,7 +2245,7 @@ namespace Singularity.Apps.Podcasts {
         private void confirm_clear_queue () {
             if (queue.items.size == 0) return;
             var dlg = new ConfirmDialog (app, _("Clear Up Next?"), "edit-clear-all-symbolic",
-                _("Every episode is removed from Up Next. The episodes stay in their shows."), _("Clear"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                _("Empties Up Next. Episodes stay in their shows."), _("Clear"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.response.connect ((r) => {
