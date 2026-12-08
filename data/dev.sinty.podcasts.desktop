@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Podcasts
-Comment=Listen to your favorite shows
+Comment=Follow and play podcasts
 Exec=singularity-podcasts %u
 Icon=dev.sinty.podcasts
 Terminal=false
