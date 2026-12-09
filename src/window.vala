@@ -802,7 +802,7 @@ namespace Singularity.Apps.Podcasts {
         private void anchor (ContextMenu menu, Widget w) {
             Graphene.Rect bounds;
             if (w.compute_bounds (menu.get_parent (), out bounds)) {
-                var rect = Gdk.Rectangle ();
+                var rect = Sit.Rectangle ();
                 rect.x = (int) bounds.origin.x;
                 rect.y = (int) bounds.origin.y;
                 rect.width = (int) bounds.size.width;
@@ -2209,11 +2209,11 @@ namespace Singularity.Apps.Podcasts {
             remove.clicked.connect (() => queue.remove (e));
             box.insert_child_after (remove, row.play);
             var drag = new DragSource ();
-            drag.actions = Gdk.DragAction.MOVE;
+            drag.actions = Sit.DragAction.MOVE;
             drag.prepare.connect ((x, y) => {
                 var v = Value (typeof (int));
                 v.set_int (index);
-                return new Gdk.ContentProvider.for_value (v);
+                return new Sit.ContentProvider.for_value (v);
             });
             drag.drag_begin.connect ((d) => {
                 drag.set_icon (new WidgetPaintable (row), 24, 24);
@@ -2221,7 +2221,7 @@ namespace Singularity.Apps.Podcasts {
             });
             drag.drag_end.connect (() => row.remove_css_class ("podcasts-dragging"));
             row.add_controller (drag);
-            var drop = new DropTarget (typeof (int), Gdk.DragAction.MOVE);
+            var drop = new DropTarget (typeof (int), Sit.DragAction.MOVE);
             drop.drop.connect ((val, x, y) => {
                 int from = val.get_int ();
                 int to = index;
@@ -2374,12 +2374,12 @@ namespace Singularity.Apps.Podcasts {
             update_actions ();
             var keys = new EventControllerKey ();
             keys.key_pressed.connect ((keyval, code, state) => {
-                bool mods = (state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK)) != 0;
-                if (keyval == Gdk.Key.space && !mods && player.episode != null && !(get_focus () is Editable) && !(get_focus () is Button)) {
+                bool mods = (state & (Sit.ModifierType.CONTROL_MASK | Sit.ModifierType.ALT_MASK | Sit.ModifierType.SHIFT_MASK)) != 0;
+                if (keyval == Sit.Key.space && !mods && player.episode != null && !(get_focus () is Editable) && !(get_focus () is Button)) {
                     player.toggle ();
                     return true;
                 }
-                if (keyval == Gdk.Key.Escape && section == "show" && !(get_focus () is Editable)) {
+                if (keyval == Sit.Key.Escape && section == "show" && !(get_focus () is Editable)) {
                     go_back ();
                     return true;
                 }

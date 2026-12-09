@@ -77,7 +77,7 @@ namespace SingularityPodcastsWidget {
             empty.margin_end = 14;
             append (empty);
 
-            path = Path.build_filename (Environment.get_user_data_dir (), "singularity", "podcasts", "library.json");
+            path = GLib.Path.build_filename (Environment.get_user_data_dir (), "singularity", "podcasts", "library.json");
             try {
                 monitor = File.new_for_path (path).monitor_file (FileMonitorFlags.NONE);
                 monitor.changed.connect ((f, o, ev) => {
@@ -217,12 +217,12 @@ namespace SingularityPodcastsWidget {
             image.icon_name = "dev.sinty.podcasts";
             foreach (string url in new string[] { e.image, e.show_image }) {
                 if (url == "") continue;
-                string file = Path.build_filename (Environment.get_user_cache_dir (), "singularity-podcasts", "artwork",
+                string file = GLib.Path.build_filename (Environment.get_user_cache_dir (), "singularity-podcasts", "artwork",
                     Checksum.compute_for_string (ChecksumType.MD5, url) + ".png");
                 if (!FileUtils.test (file, FileTest.EXISTS)) continue;
                 try {
                     var pixbuf = new Gdk.Pixbuf.from_file_at_scale (file, COVER, COVER, true);
-                    image.paintable = Gdk.Texture.for_pixbuf (pixbuf);
+                    image.paintable = Singularity.Imaging.texture_from_pixbuf (pixbuf);
                     break;
                 } catch (Error err) {
                 }

@@ -4,7 +4,7 @@ namespace Singularity.Apps.Podcasts {
 
     public class ArtworkCache : Object {
         private static ArtworkCache? instance;
-        private Gee.HashMap<string, Gdk.Texture> textures = new Gee.HashMap<string, Gdk.Texture> ();
+        private Gee.HashMap<string, Sit.Texture> textures = new Gee.HashMap<string, Sit.Texture> ();
         private Gee.HashSet<string> pending = new Gee.HashSet<string> ();
         private Gee.HashSet<string> failed = new Gee.HashSet<string> ();
         private string dir;
@@ -21,15 +21,15 @@ namespace Singularity.Apps.Podcasts {
         }
 
         private ArtworkCache () {
-            dir = Path.build_filename (Environment.get_user_cache_dir (), "singularity-podcasts", "artwork");
+            dir = GLib.Path.build_filename (Environment.get_user_cache_dir (), "singularity-podcasts", "artwork");
             DirUtils.create_with_parents (dir, 0700);
         }
 
         public string file_for (string url) {
-            return Path.build_filename (dir, Checksum.compute_for_string (ChecksumType.MD5, url) + ".png");
+            return GLib.Path.build_filename (dir, Checksum.compute_for_string (ChecksumType.MD5, url) + ".png");
         }
 
-        public Gdk.Texture? peek (string url) {
+        public Sit.Texture? peek (string url) {
             return textures[url];
         }
 
@@ -58,7 +58,7 @@ namespace Singularity.Apps.Podcasts {
 
         private async void load (string url) {
             string path = file_for (url);
-            Gdk.Texture? tex = null;
+            Sit.Texture? tex = null;
             bool fresh = false;
             try {
                 var info = File.new_for_path (path).query_info (FileAttribute.TIME_MODIFIED, FileQueryInfoFlags.NONE);
@@ -81,8 +81,8 @@ namespace Singularity.Apps.Podcasts {
             loaded (url);
         }
 
-        private async Gdk.Texture? decode (Bytes? data, string path) {
-            Gdk.Texture? result = null;
+        private async Sit.Texture? decode (Bytes? data, string path) {
+            Sit.Texture? result = null;
             try {
                 yield Async.run<bool>((c) => {
                     try {
@@ -98,7 +98,7 @@ namespace Singularity.Apps.Podcasts {
                                 pix.savev (path, "png", {}, {});
                             }
                         }
-                        result = Gdk.Texture.from_filename (path);
+                        result = Sit.Texture.from_filename (path);
                     } catch (Error e) {
                         result = null;
                     }
@@ -113,7 +113,7 @@ namespace Singularity.Apps.Podcasts {
 
     public class ArtworkView : Widget {
         private string url = "";
-        private Gdk.Texture? texture;
+        private Sit.Texture? texture;
         private int size;
         public bool fixed_size;
         private float radius;
@@ -158,21 +158,21 @@ namespace Singularity.Apps.Podcasts {
         public override void snapshot (Snapshot snap) {
             float w = get_width (), h = get_height ();
             var rect = Graphene.Rect ().init (0, 0, w, h);
-            var clip = Gsk.RoundedRect ().init_from_rect (rect, radius);
+            var clip = Sit.RoundedRect ().init_from_rect (rect, radius);
             snap.push_rounded_clip (clip);
             if (texture != null) {
                 float tw = texture.width, th = texture.height;
                 float scale = float.min (w / tw, h / th);
                 if (tw * scale < w || th * scale < h) {
-                    var bg = Gdk.RGBA ();
+                    var bg = Sit.RGBA ();
                     bg.parse ("#8e6bd8");
                     bg.alpha = 0.16f;
                     snap.append_color (bg, rect);
                 }
                 var tr = Graphene.Rect ().init ((w - tw * scale) / 2, (h - th * scale) / 2, tw * scale, th * scale);
-                snap.append_scaled_texture (texture, Gsk.ScalingFilter.TRILINEAR, tr);
+                snap.append_scaled_texture (texture, Sit.ScalingFilter.TRILINEAR, tr);
             } else {
-                var bg = Gdk.RGBA ();
+                var bg = Sit.RGBA ();
                 bg.parse ("#8e6bd8");
                 bg.alpha = 0.16f;
                 snap.append_color (bg, rect);

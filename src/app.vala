@@ -73,7 +73,7 @@ namespace Singularity.Apps.Podcasts {
             });
             var source = SettingsSchemaSource.get_default ();
             if (source != null && source.lookup ("dev.sinty.podcasts", true) != null) settings = new GLib.Settings ("dev.sinty.podcasts");
-            settings_path = Path.build_filename (Environment.get_user_config_dir (), "singularity", "podcasts.ini");
+            settings_path = GLib.Path.build_filename (Environment.get_user_config_dir (), "singularity", "podcasts.ini");
             try {
                 state.load_from_file (settings_path, KeyFileFlags.NONE);
             } catch (Error e) {
@@ -93,7 +93,7 @@ namespace Singularity.Apps.Podcasts {
             mpris.quit_requested.connect (() => quit_app ());
             var provider = new CssProvider ();
             provider.load_from_string (CSS);
-            StyleContext.add_provider_for_display (Gdk.Display.get_default (), provider, STYLE_PROVIDER_PRIORITY_USER + 1);
+            StyleContext.add_provider_for_display (Sit.Display.get_default (), provider, STYLE_PROVIDER_PRIORITY_USER + 1);
 
             var menu = new GLib.Menu ();
             var file = new GLib.Menu ();
@@ -348,7 +348,7 @@ namespace Singularity.Apps.Podcasts {
             state.set_int64 ("Playback", "last-listened", last_listened);
             state.set_double ("Playback", "rate", default_rate);
             state.set_double ("Playback", "volume", player.volume);
-            DirUtils.create_with_parents (Path.get_dirname (settings_path), 0700);
+            DirUtils.create_with_parents (GLib.Path.get_dirname (settings_path), 0700);
             try {
                 state.save_to_file (settings_path);
             } catch (Error e) {
@@ -632,7 +632,7 @@ namespace Singularity.Apps.Podcasts {
         string locale_dir = "/usr/share/locale";
         try {
             string exe = FileUtils.read_link ("/proc/self/exe");
-            locale_dir = Path.build_filename (Path.get_dirname (Path.get_dirname (exe)), "share", "locale");
+            locale_dir = GLib.Path.build_filename (GLib.Path.get_dirname (GLib.Path.get_dirname (exe)), "share", "locale");
         } catch (Error e) {
         }
         Intl.bindtextdomain ("singularity-podcasts", locale_dir);
