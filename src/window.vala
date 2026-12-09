@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Podcasts {
@@ -1116,7 +1116,7 @@ namespace Singularity.Apps.Podcasts {
                 });
             }
             string share_link = e.link != "" ? e.link : e.audio_url;
-            if (share_link != "") menu.add_item (_("Share…"), "singularity-share-symbolic", () => Singularity.Share.uris ((Gtk.Window) get_root (), { share_link }, e.title));
+            if (share_link != "") menu.add_item (_("Share…"), "singularity-share-symbolic", () => Singularity.Share.uris ((Sit.Window) get_root (), { share_link }, e.title));
             if (player.episode != e) {
                 int qi = queue.index_of (e);
                 if (qi != 0) menu.add_item (_("Play Next"), "media-skip-forward-symbolic", () => {
@@ -1869,7 +1869,7 @@ namespace Singularity.Apps.Podcasts {
                     file.replace_contents (text.data, null, false, FileCreateFlags.REPLACE_DESTINATION, null);
                     show_toast (ngettext ("%d show exported", "%d shows exported", library.shows.size).printf (library.shows.size));
                 } catch (Error e) {
-                    if (!(e is Gtk.DialogError)) show_error (_("Could Not Export"), e.message);
+                    if (!(e is Sit.DialogError)) show_error (_("Could Not Export"), e.message);
                 }
             });
         }
