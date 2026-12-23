@@ -1,0 +1,115 @@
+package podcasts
+
+import sinty.i18n as i18n
+import sinty.media as media
+import std.format
+import std.text
+import texts
+
+/// Finds the pauses long enough to jump over. Times are in nanoseconds.
+struct SilenceSkipper {
+    ThresholdDb f64
+    MinSilence i64
+    Step i64
+    since i64
+
+    fn Reset(&self) void { self.since = -1 }
+
+    /// Takes the loudness at a position and gives where to jump, or -1.
+    fn Feed(&self, loudestDb f64, position i64) i64 {
+        if loudestDb > self.ThresholdDb {
+            self.since = -1
+            return -1
+        }
+        if self.since < 0 || position < self.since {
+            self.since = position
+            return -1
+        }
+        if position - self.since < self.MinSilence return -1
+        self.since = -1
+        position + self.Step
+    }
+}
+
+fn NewSilenceSkipper() SilenceSkipper {
+    SilenceSkipper { ThresholdDb = -45.0 MinSilence = 600000000 Step = 500000000 since = -1 }
+}
+
+fn TrimThresholdDb() i64 { -40 }
+
+fn trimMinSilence() i64 { 400000000 }
+
+/// The voice boost: the middle, the width and the gain in decibels of each band.
+fn VoiceBands() texts.List { texts.Split("90 80 -8|250 200 -2|3000 2000 4|6500 3000 2", 124) }
+
+fn HasElement(factory String) bool { media.NewElement(factory).IsSome() }
+
+/// The elements the sound goes through, in order.
+fn EffectsPlan(trim bool, boost bool, canRemoveSilence bool) texts.List {
+    var names = ""
+    if trim { names = if canRemoveSilence { "audioconvert capsfilter removesilence " } else { "level " } }
+    if boost { names += "audioconvert equalizer-nbands audiodynamic volume " }
+    texts.Split(names + "audioconvert scaletempo", 32)
+}
+
+fn equalizerSettings() String {
+    const bands = VoiceBands()
+    var settings = "equalizer-nbands name=voice-eq num-bands=" + format.I32(bands.Len())
+    var at = 0
+    while at < bands.Len() {
+        const parts = texts.Split(bands.At(at), 32)
+        const band = " band" + format.I32(at) + "::"
+        settings += band + "freq=" + parts.At(0) + band + "bandwidth=" + parts.At(1) + band + "gain=" + parts.At(2)
+        at += 1
+    }
+    settings
+}
+
+fn effectSettings(factory String) String {
+    if factory == "capsfilter" return "capsfilter name=trim-caps caps=audio/x-raw,format=S16LE,channels=1"
+    if factory == "removesilence" {
+        return "removesilence name=trim remove=true squash=true threshold=" + format.I64(TrimThresholdDb()) +
+            " minimum-silence-time=" + format.I64(trimMinSilence())
+    }
+    if factory == "level" return "level name=trim-level post-messages=true interval=100000000"
+    if factory == "equalizer-nbands" return equalizerSettings()
+    if factory == "audiodynamic" {
+        return "audiodynamic name=voice-compressor characteristics=soft-knee mode=compressor threshold=0.18 ratio=0.45"
+    }
+    if factory == "volume" return "volume name=voice-gain volume=1.6"
+    if factory == "scaletempo" return "scaletempo name=tempo"
+    text.Copy(factory)
+}
+
+/// The effects as a gst-launch description.
+fn EffectsDescription(plan texts.List) String {
+    var parts = texts.NewList()
+    var at = 0
+    while at < plan.Len() {
+        parts.Append(effectSettings(plan.At(at)))
+        at += 1
+    }
+    texts.Join(parts, " ! ")
+}
+
+/// The bin the sound goes through, and whether pauses are only measured because nothing here can remove them.
+struct EffectsBin {
+    Bin media.Element
+    LevelFallback bool
+}
+
+fn BuildEffects(trim bool, boost bool) Result<EffectsBin, String> {
+    const canRemove = HasElement("removesilence")
+    const plan = EffectsPlan(trim, boost, canRemove)
+    var at = 0
+    while at < plan.Len() {
+        const factory = plan.At(at)
+        if !HasElement(factory) return .Err(i18n.Fill1(tr("The GStreamer element %s is missing."), factory))
+        at += 1
+    }
+    const bin = media.ParseBin(EffectsDescription(plan)) else {
+        return .Err(tr("Couldn't connect the audio effects."))
+    }
+    discard bin.Rename("podcasts-effects")
+    .Ok(EffectsBin { Bin = bin LevelFallback = trim && !canRemove })
+}

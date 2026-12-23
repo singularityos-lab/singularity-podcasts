@@ -1,0 +1,125 @@
+package podcasts
+
+import reals
+import sit.gio as gio
+
+enum SleepMode {
+    Off
+    Minutes
+    EndOfEpisode
+    EndOfChapter
+}
+
+fn SleepModeNumber(mode SleepMode) i32 {
+    match mode {
+        Off: 0
+        Minutes: 1
+        EndOfEpisode: 2
+        EndOfChapter: 3
+    }
+}
+
+fn SleepModeOf(number i32) SleepMode {
+    if number == 1 return .Minutes
+    if number == 2 return .EndOfEpisode
+    if number == 3 return .EndOfChapter
+    .Off
+}
+
+/// How many seconds the volume takes to fall at the end of a timer.
+fn FadeSeconds() i32 { 30 }
+
+/// Pauses playback after some minutes or at the end of an episode or chapter. Times are monotonic, in microseconds.
+struct SleepTimer {
+    Mode SleepMode
+    /// The share of the volume left while the timer fades out.
+    Level f64
+    deadline i64
+
+    fn Active(self) bool { SleepModeNumber(self.Mode) != 0 }
+
+    fn StartMinutes(&self, minutes i32, at i64) void {
+        self.StartUntil(at + i64.From(within(minutes, 1, 1440)) * 60000000)
+    }
+
+    fn StartUntil(&self, moment i64) void {
+        self.Mode = .Minutes
+        self.deadline = moment
+        self.Level = 1.0
+    }
+
+    /// The microseconds left of a timer in minutes, or -1.
+    fn TimeLeft(self, at i64) i64 {
+        if SleepModeNumber(self.Mode) != 1 return -1
+        self.deadline - at
+    }
+
+    /// Waits for the end of the episode or of the chapter.
+    fn StartTrack(&self, mode SleepMode) bool {
+        if SleepModeNumber(mode) < 2 return false
+        self.Mode = mode
+        self.Level = 1.0
+        true
+    }
+
+    /// Turns the timer off; false when it already was.
+    fn Cancel(&self) bool {
+        if !self.Active() return false
+        self.Mode = .Off
+        self.Level = 1.0
+        true
+    }
+
+    /// The seconds left, or -1 while they are unknown. The track gives its own seconds left, or -1.
+    fn Remaining(self, at i64, track f64) i32 {
+        const mode = SleepModeNumber(self.Mode)
+        if mode == 0 return -1
+        const left = self.secondsLeft(at, track)
+        if left < 0.0 && mode != 1 return -1
+        narrowed(reals.Whole(reals.Ceil(reals.Larger(left, 0.0))))
+    }
+
+    fn secondsLeft(self, at i64, track f64) f64 {
+        if SleepModeNumber(self.Mode) != 1 return track
+        reals.Of(self.deadline - at) / 1000000.0
+    }
+
+    /// Moves the fade on; true once the time is up. The level then stays low until Settle.
+    fn Update(&self, at i64, track f64) bool {
+        const mode = SleepModeNumber(self.Mode)
+        if mode == 0 return false
+        const left = self.secondsLeft(at, track)
+        if left < 0.0 && mode != 1 {
+            self.Level = 1.0
+            return false
+        }
+        self.Level = FadeLevel(left, FadeSeconds())
+        const limit = if mode == 1 { 0.0 } else { 0.25 }
+        if mode == 2 || left > limit return false
+        self.Mode = .Off
+        true
+    }
+
+    /// Ends the timer at once; false when it was off.
+    fn Finish(&self) bool {
+        if !self.Active() return false
+        self.Mode = .Off
+        true
+    }
+
+    /// Gives the volume back once playback paused.
+    fn Settle(&self) void {
+        if !self.Active() { self.Level = 1.0 }
+    }
+}
+
+fn NewSleepTimer() SleepTimer { SleepTimer { Mode = .Off Level = 1.0 deadline = 0 } }
+
+fn SleepNow() i64 { gio.GetMonotonicTime() }
+
+fn FadeLevel(left f64, seconds i32) f64 {
+    const whole = reals.Of(i64.From(seconds))
+    if left <= 0.0 return 0.0
+    if left >= whole return 1.0
+    left / whole
+}

@@ -1,0 +1,481 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+/// Follows the player in the window.
+fn playerMoved() void {
+    const w = parts() else { return }
+    const has = HasEpisode()
+    w.barReveal.SetRevealChild(has)
+    if has { w.bar.sync() }
+    setChapterIndex(-2)
+    if has { syncChapter() }
+    updateRows()
+    updateCommands()
+    if PhaseIs(.Paused) { savePosition() }
+}
+
+fn playerTicked() void {
+    const w = parts() else { return }
+    w.bar.tick()
+    const episode = CurrentEpisode() else { return }
+    const id = episode.Id()
+    const position = PlayerPosition()
+    if episode.Duration <= 0 {
+        const length = PlayerDuration()
+        if length > 0 {
+            EditEpisode(id, fn(&kept podcasts.Episode) void capture(length) { kept.Duration = length })
+            SaveSoon()
+            RefreshMprisMetadata()
+        }
+    }
+    const saved = ui.With(fn(state windowState) i32 { state.lastSaved })
+    if position - saved >= 5 || saved - position >= 5 {
+        setLastSaved(position)
+        SetPosition(id, position)
+        if episode.Played { EditEpisode(id, fn(&kept podcasts.Episode) void { kept.Played = false }) }
+    }
+    ui.With(fn(state windowState) void capture(id) {
+        state.rows.Each(fn(at i32, row episodeRow) void capture(id) {
+            discard at
+            if row.id.Same(id) { syncRow(row) }
+        })
+    })
+    syncChapter()
+}
+
+fn setLastSaved(second i32) void { ui.Edit(fn(&state windowState) void capture(second) { state.lastSaved = second }) }
+
+fn setChapterIndex(index i32) void { ui.Edit(fn(&state windowState) void capture(index) { state.chapterIndex = index }) }
+
+fn playingAt() f64 { f64.From(PlayerPosition()) }
+
+fn syncChapter() void {
+    const w = parts() else { return }
+    const episode = CurrentEpisode() else {
+        setChapterIndex(-1)
+        w.bar.setChapter(.None)
+        return
+    }
+    const index = if episode.Chapters.Len() > 0 { podcasts.ChapterAt(episode.Chapters, playingAt()) } else { -1 }
+    if index == ui.With(fn(state windowState) i32 { state.chapterIndex }) return
+    setChapterIndex(index)
+    if index < 0 {
+        w.bar.setChapter(.None)
+        return
+    }
+    const chapter = col.At(episode.Chapters, index)
+    w.bar.setChapter(.Some(text.Copy(chapter.Title)))
+}
+
+fn savePosition() void {
+    const episode = CurrentEpisode() else { return }
+    const position = PlayerPosition()
+    setLastSaved(position)
+    SetPosition(episode.Id(), position)
+}
+
+fn playerFinished(episode podcasts.Episode) void {
+    if parts().IsNone() return
+    const id = episode.Id()
+    SetPlayed(id, true)
+    SaveLibrary()
+    Dequeue(id)
+    if section() == "progress" { rebuild() }
+    const finished = i18n.Fill1(tr("Finished %s"), episode.Title)
+    if SleepActive() && CurrentSleepMode() != .Minutes {
+        FinishSleep()
+        showToast(finished, 3)
+        return
+    }
+    if playNextInQueue() return
+    showToast(finished, 3)
+}
+
+fn playNextInQueue() bool {
+    while true {
+        const id = PopQueue() else { break }
+        const next = FindEpisode(id) else { continue }
+        showToast(i18n.Fill1(tr("Up next: %s"), next.Title), 3)
+        PlayEpisode(next)
+        return true
+    }
+    false
+}
+
+fn momentUri(episode podcasts.Episode, second i32) String {
+    "sinty-podcasts://moment?show=" + gio.UriEscapeString(episode.ShowUrl, "", false) + "&episode=" +
+        gio.UriEscapeString(episode.Key(), "", false) + "&t=" + format.I32(second)
+}
+
+fn padded(value i32) String { if value < 10 { "0" + format.I32(value) } else { format.I32(value) } }
+
+fn momentText(second i32) String {
+    if second >= 3600 return format.I32(second / 3600) + ":" + padded(second / 60 % 60) + ":" + padded(second % 60)
+    format.I32(second / 60) + ":" + padded(second % 60)
+}
+
+/// Adds a link to a moment of an episode to a note, a new one without an id.
+fn addMoment(episode podcasts.Episode, second i32, note String) void {
+    const line = "[" + texts.Replace(episode.Title, "]", "") + ", " + momentText(second) + "](" + momentUri(episode, second) + ")\n"
+    sinty.AddToNote(note, episode.Title, line, fn(added Option<sinty.NoteRef>, problem String) void {
+        match added {
+            Some(kept): {
+                const told = if kept.Created {
+                    tr("Moment added to a new note")
+                } else {
+                    i18n.Fill1(tr("Moment added to %s"), kept.Title)
+                }
+                showToast(told, 3)
+            }
+            None: { ShowError(tr("Can't Add the Moment"), problem) }
+        }
+    })
+}
+
+/// Plays an episode from the moment of a link.
+fn OpenMoment(id podcasts.EpisodeId, second i32) void {
+    if FindEpisode(id).IsNone() {
+        showToast(tr("Episode removed from the library"), 3)
+        return
+    }
+    if IsCurrent(id) {
+        SeekTo(second)
+        if !PhaseIs(.Playing) { TogglePlayer() }
+        return
+    }
+    SetPosition(id, second)
+    PlayId(id)
+}
+
+fn PlayEpisode(episode podcasts.Episode) void {
+    if IsCurrent(episode.Id()) {
+        TogglePlayer()
+        return
+    }
+    startEpisode(episode.Id(), true)
+}
+
+fn startEpisode(id podcasts.EpisodeId, autoplay bool) void {
+    savePosition()
+    const found = FindEpisode(id) else { return }
+    if !found.IsDownloaded() && !sinty.NetworkAvailable() {
+        ShowError(tr("You Are Offline"), tr("Offline. Download episodes to play them without a connection."))
+        return
+    }
+    if found.Played {
+        EditEpisode(id, fn(&kept podcasts.Episode) void {
+            kept.Played = false
+            kept.Position = 0
+        })
+    }
+    const episode = FindEpisode(id) else { return }
+    setLastSaved(episode.Position)
+    const show = FindShow(episode.ShowUrl)
+    PresetRate(rateOf(show))
+    SetEffects(trimsShow(show), boostsShow(show), false)
+    Dequeue(id)
+    OpenEpisode(episode, EpisodeUri(episode), autoplay)
+    SaveSoon()
+    loadChapters(id, fn() void {})
+}
+
+fn StopPlayback() void {
+    savePosition()
+    CancelSleep()
+    StopPlayer()
+}
+
+fn BeginDownload(episode podcasts.Episode) void {
+    if !sinty.NetworkAvailable() {
+        ShowError(tr("You Are Offline"), tr("Offline."))
+        return
+    }
+    StartDownload(episode)
+    showToast(i18n.Fill1(tr("Downloading %s"), episode.Title), 3)
+}
+
+fn DeleteDownload(id podcasts.EpisodeId) void {
+    const episode = FindEpisode(id) else { return }
+    if IsCurrent(id) && episode.IsDownloaded() { StopPlayback() }
+    DropDownload(id)
+    if section() == "downloads" { rebuild() }
+}
+
+fn downloadMoved(event DownloadEvent) void {
+    if parts().IsNone() return
+    match event {
+        Progress: { updateRows() }
+        Finished(result): {
+            const title = text.Copy(result.Episode.Title)
+            if result.Problem != "" {
+                showToast(i18n.Fill1(tr("Download failed: %s"), result.Problem), 3)
+            } else {
+                if result.Episode.DownloadPath != "" { showToast(i18n.Fill1(tr("Downloaded %s"), title), 3) }
+            }
+            if section() == "downloads" { rebuild() } else { updateRows() }
+        }
+    }
+}
+
+fn chooseRate(rate f64) void {
+    ChangeRate(rate)
+    const now = PlayerRate()
+    const showUrl = match CurrentShow() {
+        Some(show): if show.Speed > 0.0 { text.Copy(show.FeedUrl) } else { "" }
+        None: ""
+    }
+    if showUrl != "" {
+        setShowSpeed(showUrl, now)
+    } else {
+        setDefaultRate(now)
+    }
+    syncBar()
+    SaveState()
+}
+
+fn setShowSpeed(url String, rate f64) void {
+    EditShow(url, fn(&show podcasts.Show) void capture(rate) { show.Speed = rate })
+    SaveSoon()
+}
+
+fn syncBar() void {
+    const w = parts() else { return }
+    w.bar.sync()
+}
+
+fn sameRate(first f64, second f64) bool { reals.Abs(first - second) < 0.01 }
+
+fn stepRate(direction i32) void {
+    const rates = PlayerRates()
+    const now = PlayerRate()
+    var index = 1
+    var at = 0
+    for rate in rates {
+        if sameRate(rate, now) { index = at }
+        at += 1
+    }
+    var wanted = index + direction
+    if wanted < 0 { wanted = 0 }
+    if wanted > at - 1 { wanted = at - 1 }
+    var place = 0
+    var target = now
+    for rate in rates {
+        if place == wanted { target = rate }
+        place += 1
+    }
+    chooseRate(target)
+    showToast(i18n.Fill1(tr("Speed %s"), podcasts.SpeedText(PlayerRate())), 3)
+}
+
+fn OpenSpeedMenu() void {
+    const w = parts() else { return }
+    const menu = sinty.NewContextMenu(w.bar.speed)
+    const now = PlayerRate()
+    const rates = PlayerRates()
+    for rate in rates {
+        menu.AddItem(podcasts.SpeedText(rate), if sameRate(rate, now) { "object-select-symbolic" } else { "" },
+            fn() void capture(rate) { chooseRate(rate) })
+    }
+    match CurrentShow() {
+        Some(show): {
+            const alone = show.Speed > 0.0
+            const url = text.Copy(show.FeedUrl)
+            const title = text.Copy(show.Title)
+            menu.AddSeparator()
+            menu.AddItem(tr("Only for This Show"), if alone { "object-select-symbolic" } else { "" },
+                fn() void capture($url, $title, alone) { toggleShowSpeed(url, title, alone) })
+        }
+        None: {}
+    }
+    menu.Popover.SetPosition(.Top)
+    menu.Popup()
+}
+
+fn toggleShowSpeed(url String, title String, alone bool) void {
+    if alone {
+        setShowSpeed(url, 0.0)
+        ChangeRate(DefaultRate())
+        syncBar()
+        showToast(i18n.Fill1(tr("%s uses the default speed"), title), 3)
+        return
+    }
+    const rate = PlayerRate()
+    setShowSpeed(url, rate)
+    showToast(i18n.Fill2(tr("%s always plays at %s"), title, podcasts.SpeedText(rate)), 3)
+}
+
+/// Gives the player the settings of its show again and tells what went wrong.
+fn applyShowSettings(withRate bool) void {
+    if !HasEpisode() return
+    ApplyShowSettings(withRate)
+    const problem = EffectsProblem()
+    if problem != "" { showToast(problem, 3) }
+    syncBar()
+}
+
+fn id3Checked(id podcasts.EpisodeId) bool { ui.With(fn(state windowState) bool capture(id) { state.id3Checked.Has(id.Text()) }) }
+
+fn canLoadChapters(episode podcasts.Episode) bool {
+    if episode.Chapters.Len() > 0 return false
+    if episode.ChaptersUrl != "" && !episode.ChaptersFetched return true
+    episode.IsDownloaded() && !id3Checked(episode.Id())
+}
+
+/// Finds the chapters of an episode, on its address or in its file.
+fn loadChapters(id podcasts.EpisodeId, $done fn() void) void {
+    const episode = FindEpisode(id) else { return }
+    if episode.Chapters.Len() > 0 || episode.ChaptersUrl == "" || episode.ChaptersFetched {
+        readFileChapters(id)
+        done()
+        return
+    }
+    const url = text.Copy(episode.ChaptersUrl)
+    const title = text.Copy(episode.Title)
+    const known = id.Clone()
+    const source = concurrent.NewCancellationSource()
+    discard sinty.RunCancellable<Result<col.Vec<podcasts.Chapter>, podcasts.NetError>>(
+        source.Token(),
+        fn(stop concurrent.Cancellation) Result<col.Vec<podcasts.Chapter>, podcasts.NetError> capture($url) { podcasts.FetchChapters(url, stop) },
+        fn(fetched Result<col.Vec<podcasts.Chapter>, podcasts.NetError>) void capture($known, $title, $done) {
+            match fetched {
+                Ok(chapters): { keepChapters(known, chapters, true) }
+                Err(problem): {
+                    if podcasts.WasUnreadable(problem) {
+                        EditEpisode(known, fn(&kept podcasts.Episode) void { kept.ChaptersFetched = true })
+                    }
+                    gio.Warning("singularity-podcasts", "podcasts: chapters for " + title + ": " + podcasts.NetErrorText(problem))
+                }
+            }
+            readFileChapters(known)
+            done()
+        }
+    )
+}
+
+fn keepChapters(id podcasts.EpisodeId, chapters col.Vec<podcasts.Chapter>, fetched bool) void {
+    EditEpisode(id, fn(&kept podcasts.Episode) void capture(chapters, fetched) {
+        kept.Chapters = col.CloneVec<podcasts.Chapter>(chapters)
+        if fetched { kept.ChaptersFetched = true }
+    })
+    SaveSoon()
+}
+
+fn readFileChapters(id podcasts.EpisodeId) void {
+    match FindEpisode(id) {
+        Some(episode): {
+            if episode.Chapters.Len() == 0 && episode.IsDownloaded() && !id3Checked(id) {
+                ui.Edit(fn(&state windowState) void capture(id) { state.id3Checked.Set(id.Text(), true) })
+                match podcasts.ReadId3File(episode.DownloadPath) {
+                    Ok(chapters): { if chapters.Len() > 0 { keepChapters(id, chapters, false) } }
+                    Err(problem): {
+                        gio.Warning("singularity-podcasts", "podcasts: chapters in " + episode.DownloadPath + ": " + problem)
+                    }
+                }
+            }
+        }
+        None: {}
+    }
+    if !IsCurrent(id) return
+    syncBar()
+    setChapterIndex(-2)
+    syncChapter()
+    updateCommands()
+}
+
+/// Plays an episode from a second of it.
+fn PlayAt(id podcasts.EpisodeId, second f64) void {
+    if !IsCurrent(id) {
+        PlayId(id)
+    } else {
+        if !PhaseIs(.Playing) { PlayPlayer() }
+    }
+    if IsCurrent(id) { SeekTo(sinty.RoundToInt(second)) }
+}
+
+fn stepChapter(direction i32) void {
+    const episode = CurrentEpisode() else { return }
+    if episode.Chapters.Len() == 0 return
+    const position = playingAt()
+    const index = podcasts.ChapterAt(episode.Chapters, position)
+    var target = index + 1
+    if direction < 0 {
+        const restarts = index >= 0 && position - col.At(episode.Chapters, index).Start > 3.0
+        target = if restarts { index } else { index - 1 }
+    }
+    if target < 0 { target = 0 }
+    if target >= episode.Chapters.Len() return
+    const chapter = col.At(episode.Chapters, target)
+    SeekTo(sinty.RoundToInt(chapter.Start))
+    showToast(chapter.Title, 3)
+}
+
+fn OpenChaptersMenu() void {
+    const w = parts() else { return }
+    const episode = CurrentEpisode() else { return }
+    if episode.Chapters.Len() == 0 return
+    const menu = sinty.NewContextMenu(w.bar.chapters)
+    const current = podcasts.ChapterAt(episode.Chapters, playingAt())
+    episode.Chapters.Each(fn(at i32, chapter podcasts.Chapter) void capture(menu, current, episode) {
+        const id = episode.Id()
+        const start = chapter.Start
+        menu.AddItem(podcasts.Clock(i64.From(sinty.TruncateToInt(start))) + "  " + chapter.Title,
+            if at == current { "object-select-symbolic" } else { "" }, fn() void capture($id, start) { PlayAt(id, start) })
+    })
+    menu.Popover.SetPosition(.Top)
+    menu.Popup()
+}
+
+fn syncSleep() void {
+    const w = parts() else { return }
+    const on = SleepActive()
+    w.bar.sleepLabel.SetVisible(on)
+    if !on {
+        w.bar.sleep.SetTooltipText(tr("Sleep Timer"))
+        return
+    }
+    const left = SleepRemaining()
+    const mode = CurrentSleepMode()
+    const what = match mode {
+        EndOfEpisode: tr("End of episode")
+        EndOfChapter: tr("End of chapter")
+        _: ""
+    }
+    const counts = left >= 0 && (mode == .Minutes || left <= podcasts.FadeSeconds() * 2)
+    const clock = podcasts.Clock(i64.From(left))
+    w.bar.sleepLabel.SetLabel(if counts { text.Copy(clock) } else { text.Copy(what) })
+    w.bar.sleep.SetTooltipText(if left >= 0 { i18n.Fill1(tr("Stops in %s"), clock) } else { text.Copy(what) })
+}
+
+fn sleepPresets() [4]i32 { [15, 30, 45, 60] }
+
+fn OpenSleepMenu() void {
+    const w = parts() else { return }
+    const episode = CurrentEpisode() else { return }
+    const menu = sinty.NewContextMenu(w.bar.sleep)
+    const presets = sleepPresets()
+    for minutes in presets {
+        menu.AddItem(i18n.Fill1(trN("%d Minute", "%d Minutes", minutes), wholeText(minutes)), "",
+            fn() void capture(minutes) { StartSleep(minutes) })
+    }
+    menu.AddItem(tr("End of Episode"), "", fn() void { StartSleepAtEpisodeEnd() })
+    if episode.Chapters.Len() > 0 && podcasts.ChapterAt(episode.Chapters, playingAt()) >= 0 {
+        menu.AddItem(tr("End of Chapter"), "", fn() void { StartSleepAtChapterEnd() })
+    }
+    menu.AddItem(tr("Custom…"), "", fn() void { chooseSleep() })
+    if SleepActive() {
+        menu.AddSeparator()
+        menu.AddItem(tr("Cancel Sleep Timer"), "process-stop-symbolic", fn() void { CancelSleep() })
+    }
+    menu.Popover.SetPosition(.Top)
+    menu.Popup()
+}

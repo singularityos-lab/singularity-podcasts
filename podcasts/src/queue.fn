@@ -1,0 +1,167 @@
+package podcasts
+
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.json as tree
+import std.text
+
+/// The most episodes the queue holds.
+fn QueueLimit() i32 { 1000 }
+
+/// The episodes that play next, saved after every change.
+struct PlayQueue {
+    Items col.Vec<EpisodeId>
+    Error String
+    path String
+
+    /// Writes the queue; the reason of a failure stays in Error.
+    fn Save(&self) bool {
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        writeWhole(&writer, "version", 1)
+        writer.SetMemberName("queue")
+        writer.BeginArray()
+        self.Items.Each(fn(at i32, item EpisodeId) void capture(&writer) {
+            discard at
+            writer.BeginObject()
+            writeText(&writer, "show", item.Show)
+            writeText(&writer, "episode", item.Key)
+            writer.EndObject()
+        })
+        writer.EndArray()
+        writer.EndObject()
+        self.Error = writeFile(self.path, writer.Text())
+        self.Error == ""
+    }
+
+    fn IndexOf(self, id EpisodeId) i32 {
+        var found = -1
+        self.Items.Each(fn(at i32, item EpisodeId) void capture(&found, id) {
+            if found < 0 && item.Same(id) { found = at }
+        })
+        found
+    }
+
+    fn Contains(self, id EpisodeId) bool { self.IndexOf(id) >= 0 }
+
+    /// Puts an episode last; false when it is there already.
+    fn Add(&self, id EpisodeId) bool {
+        if self.Contains(id) || self.Items.Len() >= QueueLimit() return false
+        self.Items.Push(id.Clone())
+        discard self.Save()
+        true
+    }
+
+    /// Puts an episode first; false when it was first already.
+    fn AddNext(&self, id EpisodeId) bool {
+        const at = self.IndexOf(id)
+        if at == 0 return false
+        if at > 0 { discard self.Items.RemoveAt(at) }
+        self.Items.Insert(0, id.Clone())
+        self.Items.Truncate(QueueLimit())
+        discard self.Save()
+        true
+    }
+
+    fn Remove(&self, id EpisodeId) bool {
+        const at = self.IndexOf(id)
+        if at < 0 return false
+        discard self.Items.RemoveAt(at)
+        discard self.Save()
+        true
+    }
+
+    fn Move(&self, start i32, target i32) bool {
+        if start < 0 || start >= self.Items.Len() return false
+        const place = within(target, 0, self.Items.Len() - 1)
+        if place == start return false
+        const item = self.Items.RemoveAt(start)
+        self.Items.Insert(place, $item)
+        discard self.Save()
+        true
+    }
+
+    fn Pop(&self) Option<EpisodeId> {
+        if self.Items.Len() == 0 return .None
+        const item = self.Items.RemoveAt(0)
+        discard self.Save()
+        .Some(item)
+    }
+
+    /// Empties the queue; false when it was empty.
+    fn Clear(&self) bool {
+        if self.Items.Len() == 0 return false
+        self.Items = col.NewVec<EpisodeId>()
+        discard self.Save()
+        true
+    }
+
+    /// The queued episodes that the library still has.
+    fn Resolve(self, library Library) col.Vec<Episode> {
+        var list = col.NewVec<Episode>()
+        self.Items.Each(fn(at i32, item EpisodeId) void capture(&list, library) {
+            discard at
+            const found = library.FindEpisode(item) else { return }
+            list.Push($found)
+        })
+        list
+    }
+
+    /// Drops the episodes the library lost; false when none was.
+    fn Prune(&self, library Library) bool {
+        var kept = col.NewVec<EpisodeId>()
+        self.Items.Each(fn(at i32, item EpisodeId) void capture(&kept, library) {
+            discard at
+            if library.HasEpisode(item) { kept.Push(item.Clone()) }
+        })
+        if kept.Len() == self.Items.Len() return false
+        self.Items = kept
+        discard self.Save()
+        true
+    }
+}
+
+fn parseQueue(source String) Result<col.Vec<EpisodeId>, String> {
+    var list = col.NewVec<EpisodeId>()
+    const parsed = tree.Parse(source) else problem { return .Err(json.ErrorText(source, problem)) }
+    const answer = match parsed {
+        Object(found): found
+        _: { return .Ok(list) }
+    }
+    var root = answer
+    const listed = json.TakeArray(&root, "queue") else { return .Ok(list) }
+    var entries = listed
+    var seen = col.NewMap<bool>()
+    while list.Len() < QueueLimit() {
+        const value = entries.PopFront() else { break }
+        match value {
+            Object(found): {
+                var item = found
+                const id = EpisodeId { Show = json.TakeText(&item, "show", "") Key = json.TakeText(&item, "episode", "") }
+                if id.Show != "" && id.Key != "" && !seen.Has(id.Text()) {
+                    seen.Set(id.Text(), true)
+                    list.Push($id)
+                }
+            }
+            _: {}
+        }
+    }
+    .Ok(list)
+}
+
+/// Loads the queue saved in a file; the reason of a failure stays in Error.
+fn OpenQueue(path String) PlayQueue {
+    var queue = PlayQueue { Items = col.NewVec<EpisodeId>() Error = "" path = text.Copy(path) }
+    if path == "" || !gio.FileTest(path, gio.FileTestExists()) return queue
+    const source = readFile(path) else problem {
+        queue.Error = problem
+        return queue
+    }
+    const items = parseQueue(source) else problem {
+        queue.Error = problem
+        return queue
+    }
+    queue.Items = items
+    queue
+}

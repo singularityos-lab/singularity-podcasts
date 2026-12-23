@@ -1,0 +1,158 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.media as media
+import sit.gio as gio
+import std.text
+import texts
+
+@threadlocal
+var remote Option<media.MprisService> = .None
+
+/// Publishes the player for the media controls of the desktop.
+fn StartMpris($raise fn() void, $quit fn() void) void {
+    const identity = media.MprisIdentity {
+        Identity = tr("Podcasts")
+        DesktopEntry = "dev.sinty.podcasts"
+        CanRaise = true
+        UriSchemes = texts.NewList()
+        MimeTypes = texts.NewList()
+        Modes = false
+    }
+    const started = media.NewMprisService(
+        "singularity-podcasts",
+        $identity,
+        fn(name String) Option<sinty.Variant> { mprisValue(name) },
+        fn(name String, value sinty.Variant) void {
+            if name == "Volume" { SetPlayerVolume(value.Double()) }
+            if name == "Rate" { ChangeRate(value.Double()) }
+        },
+        fn(command media.MprisCommand) void { runCommand(command) },
+        fn(command media.MprisCommand) void capture($raise, $quit) {
+            match command {
+                Raise: { raise() }
+                Quit: { quit() }
+                _: {}
+            }
+        }
+    )
+    const found = started else problem {
+        gio.Warning("singularity-podcasts", "podcasts: MPRIS is not available: " + problem)
+        return
+    }
+    var held Option<media.MprisService> = .Some($found)
+    remote.Edit(fn(&state Option<media.MprisService>) void capture(&held) { state = replace held with .None })
+    OnPlayer(fn(event PlayerEvent) void { announcePlayer(event) })
+}
+
+fn StopMpris() void { remote.Edit(fn(&state Option<media.MprisService>) void { state = .None }) }
+
+fn runCommand(command media.MprisCommand) void {
+    match command {
+        Next: { SkipPlayer(SkipForward()) }
+        Previous: { SkipPlayer(-SkipBack()) }
+        Pause: { if PlayerBusy() { PausePlayer() } }
+        PlayPause: { TogglePlayer() }
+        Stop: { PausePlayer() }
+        Play: { PlayPlayer() }
+        Seek(offset): {
+            if !HasEpisode() return
+            const target = PlayerMoment() + offset
+            SeekTo(sinty.TruncateToInt(reals.Of(if target > 0 { target } else { 0 }) / 1000000.0))
+        }
+        SetPosition(wanted): { movePlayer(wanted) }
+        _: {}
+    }
+}
+
+fn movePlayer(wanted media.MprisPosition) void {
+    const episode = CurrentEpisode() else { return }
+    if wanted.Track != trackPath(episode) || wanted.Position < 0 return
+    const length = i64.From(PlayerDuration())
+    if length > 0 && wanted.Position > length * 1000000 return
+    SeekTo(sinty.TruncateToInt(reals.Of(wanted.Position) / 1000000.0))
+}
+
+fn trackPath(episode podcasts.Episode) String {
+    "/dev/sinty/podcasts/track/" + texts.FormatUnsigned(u64.From(gio.StrHash(episode.ShowUrl + episode.Key())), 10)
+}
+
+fn announceNames(names String) void {
+    if remote.With(fn(state Option<media.MprisService>) bool { state.IsNone() }) return
+    media.EmitMprisProperties(texts.Split(names, 44), fn(name String) Option<sinty.Variant> { mprisValue(name) })
+}
+
+/// Announces the facts of the episode again.
+fn RefreshMprisMetadata() void { announceNames("Metadata") }
+
+fn announcePlayer(event PlayerEvent) void {
+    match event {
+        State: { announceNames("PlaybackStatus,CanPlay,CanPause,CanSeek,CanGoNext,CanGoPrevious") }
+        Episode: { announceNames("Metadata,CanPlay,CanPause,CanSeek,CanGoNext,CanGoPrevious") }
+        Rate: { announceNames("Rate") }
+        Seeked(moment): { media.EmitMprisSeeked(moment) }
+        _: {}
+    }
+}
+
+fn playbackStatus() String {
+    match PlayerPhase() {
+        Playing: "Playing"
+        Loading: "Playing"
+        Paused: "Paused"
+        Stopped: "Stopped"
+    }
+}
+
+fn mprisValue(name String) Option<sinty.Variant> {
+    if name == "PlaybackStatus" return .Some(sinty.VariantText(playbackStatus()))
+    if name == "Rate" return .Some(sinty.VariantDouble(PlayerRate()))
+    if name == "MinimumRate" return .Some(sinty.VariantDouble(0.5))
+    if name == "MaximumRate" return .Some(sinty.VariantDouble(3.0))
+    if name == "Volume" return .Some(sinty.VariantDouble(PlayerVolume()))
+    if name == "Position" return .Some(sinty.VariantInt64(if HasEpisode() { PlayerMoment() } else { 0 }))
+    if name == "CanControl" return .Some(sinty.VariantBool(true))
+    if name == "Metadata" return .Some(mprisMetadata())
+    if name == "CanPlay" || name == "CanPause" || name == "CanSeek" || name == "CanGoNext" || name == "CanGoPrevious" {
+        return .Some(sinty.VariantBool(HasEpisode()))
+    }
+    .None
+}
+
+fn oneText(value String) sinty.Variant {
+    var list = texts.NewList()
+    list.Append(text.Copy(value))
+    sinty.VariantStrings(list)
+}
+
+fn mprisMetadata() sinty.Variant {
+    var facts = sinty.NewVariantBuilder("a{sv}")
+    const episode = CurrentEpisode() else {
+        facts.AddEntry("mpris:trackid", sinty.VariantObjectPath(media.MprisNoTrack()))
+        return facts.End()
+    }
+    facts.AddEntry("mpris:trackid", sinty.VariantObjectPath(trackPath(episode)))
+    facts.AddEntry("xesam:title", sinty.VariantText(episode.Title))
+    var art = text.Copy(episode.ImageUrl)
+    match FindShow(episode.ShowUrl) {
+        Some(show): {
+            facts.AddEntry("xesam:album", sinty.VariantText(show.Title))
+            facts.AddEntry("xesam:artist", oneText(if show.Author != "" { text.Copy(show.Author) } else { text.Copy(show.Title) }))
+            if art == "" { art = text.Copy(show.ImageUrl) }
+        }
+        None: {}
+    }
+    const length = i64.From(PlayerDuration())
+    if length > 0 { facts.AddEntry("mpris:length", sinty.VariantInt64(length * 1000000)) }
+    if art != "" { facts.AddEntry("mpris:artUrl", sinty.VariantText(artworkUri(art))) }
+    if episode.AudioUrl != "" { facts.AddEntry("xesam:url", sinty.VariantText(episode.AudioUrl)) }
+    facts.End()
+}
+
+fn artworkUri(url String) String {
+    const file = ArtworkFile(url)
+    if gio.FileTest(file, gio.FileTestExists()) return gio.FilenameToUri(file)
+    text.Copy(url)
+}

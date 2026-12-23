@@ -1,0 +1,317 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.services as services
+import sit
+import std.text
+import texts
+
+/// A row of a list of episodes.
+struct episodeRow {
+    id podcasts.EpisodeId
+    withShow bool
+    row sit.ListBoxRow
+    box sit.Box
+    play sit.Button
+    meta sit.Label
+    downloadLabel sit.Label
+    downloadIcon sit.Image
+    progress sit.ProgressBar
+}
+
+fn titleLabel(title String) sit.Label {
+    const label = sit.NewLabel(title)
+    label.AddCssClass("podcasts-episode-title")
+    label.SetXalign(0.0)
+    label.SetWrap(true)
+    label.SetLines(2)
+    label.SetEllipsize(.End)
+    label
+}
+
+fn captionLabel(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass("dim-label")
+    label.AddCssClass("caption")
+    label.SetXalign(0.0)
+    label.SetEllipsize(.End)
+    label
+}
+
+fn middleLines() sit.Box {
+    const lines = sit.NewBox(.Vertical, 3)
+    lines.SetHexpand(true)
+    lines.SetValign(.Center)
+    lines
+}
+
+/// Makes the row of an episode and keeps it up to date while it is shown.
+fn newEpisodeRow(episode podcasts.Episode, withShow bool) episodeRow {
+    const id = episode.Id()
+    const row = sit.NewListBoxRow()
+    const box = sit.NewBox(.Horizontal, 12)
+    if withShow {
+        const art = NewArtworkView(44, 8, false)
+        art.Widget.Widget.SetValign(.Center)
+        art.SetUrl(episodeArt(episode, FindShow(episode.ShowUrl)))
+        box.Append(art.Widget.Widget)
+    }
+    const lines = middleLines()
+    lines.Append(titleLabel(episode.Title))
+    const meta = captionLabel("")
+    lines.Append(meta)
+    const progress = sit.NewProgressBar()
+    progress.AddCssClass("podcasts-progress")
+    progress.SetMarginTop(2)
+    progress.SetSizeRequest(120, -1)
+    progress.SetHalign(.Start)
+    lines.Append(progress)
+    box.Append(lines)
+    const downloadLabel = sit.NewLabel("")
+    downloadLabel.AddCssClass("podcasts-player-time")
+    downloadLabel.SetValign(.Center)
+    box.Append(downloadLabel)
+    const downloadIcon = sit.NewImageFromIconName("folder-download-symbolic")
+    downloadIcon.AddCssClass("dim-label")
+    downloadIcon.SetTooltipText(tr("Downloaded"))
+    downloadIcon.SetValign(.Center)
+    box.Append(downloadIcon)
+    const play = sit.NewButtonFromIconName("media-playback-start-symbolic")
+    play.AddCssClass("podcasts-round")
+    play.SetValign(.Center)
+    const played = id.Clone()
+    discard play.OnClicked(fn() void capture($played) { PlayId(played) })
+    box.Append(play)
+    const more = roundButton("view-more-symbolic")
+    more.SetValign(.Center)
+    more.SetTooltipText(tr("More"))
+    const listed = id.Clone()
+    discard more.OnClicked(fn() void capture($listed, more) {
+        const menu = sinty.NewContextMenu(more)
+        fillEpisodeMenu(menu, more.AsWidget(), listed)
+        menu.Popover.SetPosition(.Bottom)
+        menu.Popup()
+    })
+    box.Append(more)
+    row.SetChild(box)
+    const clicked = id.Clone()
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    discard click.OnPressed(fn(presses i32, x f64, y f64) void capture($clicked, row) {
+        discard presses
+        const menu = sinty.NewContextMenu(row)
+        fillEpisodeMenu(menu, row.AsWidget(), clicked)
+        menu.PointAt(sinty.TruncateToInt(x), sinty.TruncateToInt(y))
+        menu.Popup()
+    })
+    row.AddController(click)
+    const made = episodeRow {
+        id = id withShow = withShow row = row box = box play = play meta = meta downloadLabel = downloadLabel
+        downloadIcon = downloadIcon progress = progress
+    }
+    syncRow(made)
+    keepRow(made.copy())
+    made
+}
+
+methods episodeRow {
+    fn copy(self) episodeRow {
+        episodeRow {
+            id = self.id.Clone() withShow = self.withShow row = self.row box = self.box play = self.play meta = self.meta
+            downloadLabel = self.downloadLabel downloadIcon = self.downloadIcon progress = self.progress
+        }
+    }
+}
+
+fn keepRow($row episodeRow) void {
+    var pending Option<episodeRow> = .Some(row)
+    ui.Edit(fn(&state windowState) void capture(&pending) {
+        const added = replace pending with .None else { return }
+        state.rows.Push($added)
+    })
+}
+
+fn updateRows() void {
+    ui.With(fn(state windowState) void {
+        state.rows.Each(fn(at i32, row episodeRow) void {
+            discard at
+            syncRow(row)
+        })
+    })
+}
+
+fn playLabel(busy bool, started bool) String {
+    if busy return tr("Pause")
+    if started return tr("Resume")
+    tr("Play")
+}
+
+/// Brings the row of an episode up to date.
+fn syncRow(row episodeRow) void {
+    const episode = FindEpisode(row.id) else { return }
+    const current = IsCurrent(row.id)
+    const busy = current && PlayerBusy()
+    row.play.SetIconName(if busy { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" })
+    row.play.SetTooltipText(playLabel(busy, episode.InProgress()))
+    if current { row.row.AddCssClass("podcasts-current") } else { row.row.RemoveCssClass("podcasts-current") }
+    if episode.Played { row.row.AddCssClass("podcasts-played") } else { row.row.RemoveCssClass("podcasts-played") }
+    var facts = texts.NewList()
+    if row.withShow && HasShow(episode.ShowUrl) { facts.Append(ShowTitle(episode.ShowUrl)) }
+    const day = podcasts.DateText(episode.Published)
+    if day != "" { facts.Append($day) }
+    const position = if current { PlayerPosition() } else { episode.Position }
+    const playing = if current { PlayerDuration() } else { 0 }
+    const length = if episode.Duration > 0 { episode.Duration } else { playing }
+    const started = !episode.Played && position > 0 && length > 0
+    if episode.Played { facts.Append(tr("Played")) }
+    if started { facts.Append(podcasts.RemainingText(length - position)) }
+    if !episode.Played && !started && length > 0 { facts.Append(podcasts.LengthText(length)) }
+    row.meta.SetLabel(texts.Join(facts, " · "))
+    row.progress.SetVisible(started)
+    if started { row.progress.SetFraction(reals.Clamped(f64.From(position) / f64.From(length), 0.0, 1.0)) }
+    const loading = IsDownloading(row.id)
+    const share = DownloadFraction(row.id)
+    row.downloadLabel.SetVisible(loading)
+    row.downloadLabel.SetLabel(if share > 0.0 { wholeText(sinty.TruncateToInt(share * 100.0)) + "%" } else { tr("Waiting") })
+    row.downloadLabel.SetTooltipText(tr("Downloading"))
+    row.downloadIcon.SetVisible(!loading && episode.DownloadPath != "")
+}
+
+/// Opens the details of the row that was chosen in a list.
+fn openRow(row sit.ListBoxRow) void {
+    const wanted = sinty.WidgetKey(row)
+    const id = ui.With(fn(state windowState) Option<podcasts.EpisodeId> capture(wanted) {
+        var found Option<podcasts.EpisodeId> = .None
+        state.rows.Each(fn(at i32, known episodeRow) void capture(&found, wanted) {
+            discard at
+            if sinty.WidgetKey(known.row) == wanted { found = .Some(known.id.Clone()) }
+        })
+        found
+    })
+    const chosen = id else { return }
+    const episode = FindEpisode(chosen) else { return }
+    ShowDetails(episode)
+}
+
+fn PlayId(id podcasts.EpisodeId) void {
+    const episode = FindEpisode(id) else { return }
+    PlayEpisode(episode)
+}
+
+fn fillEpisodeMenu(menu sinty.ContextMenu, anchor sit.WidgetRef, id podcasts.EpisodeId) void {
+    const episode = FindEpisode(id) else { return }
+    const current = IsCurrent(id)
+    const busy = current && PlayerBusy()
+    const played = id.Clone()
+    menu.AddItem(playLabel(busy, episode.InProgress()),
+        if busy { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" },
+        fn() void capture($played) { PlayId(played) })
+    const shown = episode.Clone()
+    menu.AddItem(tr("Details"), "document-properties-symbolic", fn() void capture($shown) { ShowDetails(shown) })
+    if current && sinty.NotesAvailable() { addMomentItem(menu, anchor, episode) }
+    addShareItem(menu, episode)
+    if !current { addQueueItems(menu, episode) }
+    const marked = id.Clone()
+    if episode.Played {
+        menu.AddItem(tr("Mark as Unplayed"), "mail-unread-symbolic", fn() void capture($marked) { SetPlayed(marked, false) })
+    } else {
+        menu.AddItem(tr("Mark as Played"), "object-select-symbolic", fn() void capture($marked) {
+            if IsCurrent(marked) { StopPlayback() }
+            SetPlayed(marked, true)
+        })
+    }
+    addDownloadItem(menu, episode)
+    addPageItems(menu, episode)
+    if section() == "queue" { addMoveItems(menu, id) }
+}
+
+fn addMomentItem(menu sinty.ContextMenu, anchor sit.WidgetRef, episode podcasts.Episode) void {
+    const at = PlayerPosition()
+    const about = episode.Clone()
+    menu.AddItem(tr("Add Moment to a Note…"), "document-send-symbolic", fn() void capture(anchor, $about, at) {
+        const noted = about.Clone()
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(anchor, $noted, at) {
+            const kept = noted.Clone()
+            if anchor.IsAlive() {
+                sinty.PickNoteUnder(anchor, fn(note String) void capture($kept, at) { addMoment(kept, at, note) }, fn() void {})
+            }
+            false
+        })
+    })
+}
+
+fn addShareItem(menu sinty.ContextMenu, episode podcasts.Episode) void {
+    const link = if episode.Link != "" { text.Copy(episode.Link) } else { text.Copy(episode.AudioUrl) }
+    if link == "" return
+    const title = text.Copy(episode.Title)
+    menu.AddItem(tr("Share…"), "singularity-share-symbolic", fn() void capture($link, $title) {
+        const w = parts() else { return }
+        var links = texts.NewList()
+        links.Append(text.Copy(link))
+        discard services.ShareUris(w.window.Window, links, title)
+    })
+}
+
+fn addQueueItems(menu sinty.ContextMenu, episode podcasts.Episode) void {
+    const at = QueueIndex(episode.Id())
+    if at != 0 {
+        const next = episode.Clone()
+        menu.AddItem(tr("Play Next"), "media-skip-forward-symbolic", fn() void capture($next) {
+            EnqueueNext(next.Id())
+            showToast(i18n.Fill1(tr("%s plays next"), next.Title), 3)
+        })
+    }
+    const id = episode.Id()
+    if at < 0 {
+        menu.AddItem(tr("Add to Up Next"), "list-add-symbolic", fn() void capture($id) {
+            Enqueue(id)
+            showToast(tr("Added to Up Next"), 3)
+        })
+    } else {
+        menu.AddItem(tr("Remove from Up Next"), "list-remove-symbolic", fn() void capture($id) { Dequeue(id) })
+    }
+}
+
+fn addDownloadItem(menu sinty.ContextMenu, episode podcasts.Episode) void {
+    const id = episode.Id()
+    if IsDownloading(id) {
+        menu.AddItem(tr("Cancel Download"), "process-stop-symbolic", fn() void capture($id) { CancelDownload(id) })
+        return
+    }
+    if episode.IsDownloaded() {
+        menu.AddItem(tr("Delete Download"), "user-trash-symbolic", fn() void capture($id) { DeleteDownload(id) })
+        return
+    }
+    const wanted = episode.Clone()
+    menu.AddItem(tr("Download"), "folder-download-symbolic", fn() void capture($wanted) { BeginDownload(wanted) })
+}
+
+fn addPageItems(menu sinty.ContextMenu, episode podcasts.Episode) void {
+    if section() != "show" && HasShow(episode.ShowUrl) {
+        const url = text.Copy(episode.ShowUrl)
+        menu.AddItem(tr("Go to Show"), "view-grid-symbolic", fn() void capture($url) { OpenShow(url) })
+    }
+    if episode.Link != "" {
+        const link = text.Copy(episode.Link)
+        menu.AddItem(tr("Open Episode Page"), "web-browser-symbolic", fn() void capture($link) { openLink(link) })
+    }
+    const audio = text.Copy(episode.AudioUrl)
+    menu.AddItem(tr("Copy Audio Address"), "edit-copy-symbolic", fn() void capture($audio) { copyAddress(audio) })
+}
+
+fn addMoveItems(menu sinty.ContextMenu, id podcasts.EpisodeId) void {
+    const at = QueueIndex(id)
+    if at < 0 return
+    menu.AddSeparator()
+    if at > 0 {
+        menu.AddItem(tr("Move to Top"), "go-up-symbolic", fn() void capture(at) { discard MoveQueued(at, 0) })
+        menu.AddItem(tr("Move Up"), "go-up-symbolic", fn() void capture(at) { discard MoveQueued(at, at - 1) })
+    }
+    if at < QueueCount() - 1 {
+        menu.AddItem(tr("Move Down"), "go-down-symbolic", fn() void capture(at) { discard MoveQueued(at, at + 1) })
+    }
+}

@@ -1,0 +1,614 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.media as media
+import sit
+import std.text
+
+enum PlayState {
+    Stopped
+    Loading
+    Playing
+    Paused
+}
+
+fn playStateNumber(state PlayState) i32 {
+    match state {
+        Stopped: 0
+        Loading: 1
+        Playing: 2
+        Paused: 3
+    }
+}
+
+/// What the player tells the rest of the app.
+enum PlayerEvent {
+    State
+    Episode
+    Rate
+    Tick
+    Failed(String)
+    Finished(podcasts.Episode)
+    /// The new position in microseconds.
+    Seeked(i64)
+}
+
+/// The speeds offered.
+fn PlayerRates() [8]f64 { [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] }
+
+/// Seconds the button to go back skips.
+fn SkipBack() i32 { 10 }
+
+/// Seconds the button to go forward skips.
+fn SkipForward() i32 { 30 }
+
+struct playerState {
+    playbin Option<media.Element>
+    watch Option<media.BusWatch>
+    tracker Option<media.InputTracker>
+    tick u32
+    episode Option<podcasts.Episode>
+    phase PlayState
+    rate f64
+    volume f64
+    fade f64
+    wantPlaying bool
+    prerolled bool
+    running bool
+    buffering bool
+    pendingSeek i64
+    lastPosition i64
+    trim bool
+    boost bool
+    levelFallback bool
+    skipper podcasts.SilenceSkipper
+    effectsProblem String
+    listeners col.Vec<sinty.Callback<PlayerEvent>>
+}
+
+@threadlocal
+var player playerState = playerState {
+    playbin = .None watch = .None tracker = .None tick = 0 episode = .None phase = .Stopped rate = 1.0 volume = 1.0 fade = 1.0
+    wantPlaying = false prerolled = false running = false buffering = false pendingSeek = -1 lastPosition = 0 trim = false boost = false
+    levelFallback = false skipper = podcasts.NewSilenceSkipper() effectsProblem = "" listeners = col.NewVec<sinty.Callback<PlayerEvent>>()
+}
+
+/// Prepares the playback element.
+fn OpenPlayer() void {
+    const element = media.NewNamedElement("playbin", "podcasts-player") else { return }
+    discard element.SetWhole("flags", 274)
+    var watch Option<media.BusWatch> = .None
+    match element.Bus() {
+        Some(bus): { watch = .Some(media.WatchBus($bus, fn(message media.Message) void { readMessage(message) })) }
+        None: {}
+    }
+    var held Option<media.Element> = .Some($element)
+    const tick = sit.AddTimeout(sit.PriorityDefault(), 500, fn() bool {
+        if PhaseIs(.Playing) { announce(.Tick) }
+        true
+    })
+    player.Edit(fn(&state playerState) void capture(&held, &watch, tick) {
+        state.playbin = replace held with .None
+        state.watch = replace watch with .None
+        state.tick = tick
+    })
+    installEffects()
+}
+
+/// Gives the playback element back.
+fn ReleasePlayer() void {
+    const tick = player.Edit(fn(&state playerState) u32 {
+        const running = state.tick
+        state.tick = 0
+        running
+    })
+    if tick != 0 { discard sit.RemoveSource(tick) }
+    player.Edit(fn(&state playerState) void { state.watch = .None })
+    discard turn(.Null)
+    player.Edit(fn(&state playerState) void {
+        state.tracker = .None
+        state.playbin = .None
+    })
+}
+
+/// Calls a handler with everything the player tells.
+fn OnPlayer($handler fn(PlayerEvent) void) void {
+    var pending Option<sinty.Callback<PlayerEvent>> = .Some(sinty.NewCallback<PlayerEvent>($handler))
+    player.Edit(fn(&state playerState) void capture(&pending) {
+        const callback = replace pending with .None else { return }
+        state.listeners.Push($callback)
+    })
+}
+
+fn announce(event PlayerEvent) void {
+    const handlers = player.With(fn(state playerState) col.Vec<sinty.Callback<PlayerEvent>> {
+        var copies = col.NewVec<sinty.Callback<PlayerEvent>>()
+        state.listeners.Each(fn(at i32, item sinty.Callback<PlayerEvent>) void capture(&copies) {
+            discard at
+            copies.Push(item.Clone())
+        })
+        copies
+    })
+    var at = 0
+    while at < handlers.Len() {
+        handlers.Visit(at, fn(item sinty.Callback<PlayerEvent>) void capture(event) { item.Call(event) })
+        at += 1
+    }
+}
+
+fn sharedElement(element Option<media.Element>) Option<media.Element> {
+    match element {
+        Some(found): .Some(found.Share())
+        None: .None
+    }
+}
+
+fn playbin() Option<media.Element> {
+    player.With(fn(state playerState) Option<media.Element> { sharedElement(state.playbin) })
+}
+
+fn turn(target media.ElementState) bool {
+    const element = playbin() else { return false }
+    element.SetState(target)
+}
+
+/// Tells whether episodes can be played at all.
+fn PlayerAvailable() bool { playbin().IsSome() }
+
+fn clonedEpisode(episode Option<podcasts.Episode>) Option<podcasts.Episode> {
+    match episode {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// The episode loaded, as the library knows it.
+fn CurrentEpisode() Option<podcasts.Episode> {
+    const held = player.With(fn(state playerState) Option<podcasts.Episode> { clonedEpisode(state.episode) }) else { return .None }
+    const known = FindEpisode(held.Id())
+    if known.IsSome() return known
+    .Some(held)
+}
+
+fn HasEpisode() bool { player.With(fn(state playerState) bool { state.episode.IsSome() }) }
+
+fn sameEpisode(episode Option<podcasts.Episode>, id podcasts.EpisodeId) bool {
+    match episode {
+        Some(found): found.Id().Same(id)
+        None: false
+    }
+}
+
+/// Tells whether an episode is the one loaded.
+fn IsCurrent(id podcasts.EpisodeId) bool {
+    player.With(fn(state playerState) bool capture(id) { sameEpisode(state.episode, id) })
+}
+
+fn PlayerPhase() PlayState { player.With(fn(state playerState) PlayState { state.phase }) }
+
+fn PhaseIs(phase PlayState) bool { playStateNumber(PlayerPhase()) == playStateNumber(phase) }
+
+fn wantsPlaying() bool { player.With(fn(state playerState) bool { state.wantPlaying }) }
+
+/// Tells whether the episode plays, or will once it is loaded.
+fn PlayerPlaying() bool { PhaseIs(.Playing) || (PhaseIs(.Loading) && wantsPlaying()) }
+
+/// Tells whether the episode plays or loads.
+fn PlayerBusy() bool { PhaseIs(.Playing) || PhaseIs(.Loading) }
+
+fn PlayerRate() f64 { player.With(fn(state playerState) f64 { state.rate }) }
+
+fn PlayerVolume() f64 { player.With(fn(state playerState) f64 { state.volume }) }
+
+/// Why the effects could not be set up, empty when they are.
+fn EffectsProblem() String { player.With(fn(state playerState) String { text.Copy(state.effectsProblem) }) }
+
+fn setPhase(phase PlayState) void {
+    if PhaseIs(phase) return
+    player.Edit(fn(&state playerState) void capture(phase) { state.phase = phase })
+    announce(.State)
+}
+
+fn setRate(rate f64) void {
+    const next = reals.Clamped(rate, 0.5, 3.0)
+    if next == PlayerRate() return
+    player.Edit(fn(&state playerState) void capture(next) { state.rate = next })
+    announce(.Rate)
+}
+
+fn SetPlayerVolume(volume f64) void {
+    player.Edit(fn(&state playerState) void capture(volume) { state.volume = reals.Clamped(volume, 0.0, 1.0) })
+    applyVolume()
+}
+
+/// Lowers the volume by a share, for the end of the sleep timer.
+fn SetPlayerFade(fade f64) void {
+    player.Edit(fn(&state playerState) void capture(fade) { state.fade = reals.Clamped(fade, 0.0, 1.0) })
+    applyVolume()
+}
+
+fn applyVolume() void {
+    const element = playbin() else { return }
+    discard element.SetReal("volume", player.With(fn(state playerState) f64 { state.volume * state.fade }))
+}
+
+fn installEffects() void {
+    const element = playbin() else { return }
+    player.Edit(fn(&state playerState) void {
+        state.effectsProblem = ""
+        state.levelFallback = false
+        state.tracker = .None
+        state.skipper.Reset()
+    })
+    const trim = player.With(fn(state playerState) bool { state.trim })
+    const boost = player.With(fn(state playerState) bool { state.boost })
+    match placeEffects(element, trim, boost, trim) {
+        Some(problem): { player.Edit(fn(&state playerState) void capture(problem) { state.effectsProblem = text.Copy(problem) }) }
+        None: { return }
+    }
+    if placeEffects(element, false, false, trim).IsNone() return
+    const plain = media.NewElement("scaletempo") else { return }
+    useFilter(element, plain, trim, false)
+}
+
+/// Builds the effects and sets them on the player, or tells why they cannot be built.
+fn placeEffects(element media.Element, trim bool, boost bool, wantsTrim bool) Option<String> {
+    match podcasts.BuildEffects(trim, boost) {
+        Ok(effects): {
+            useFilter(element, effects.Bin, wantsTrim, effects.LevelFallback)
+            return .None
+        }
+        Err(reason): { return .Some(reason) }
+    }
+}
+
+fn useFilter(element media.Element, filter media.Element, trim bool, fallback bool) void {
+    var tracker Option<media.InputTracker> = .None
+    if trim && !fallback { tracker = media.NewInputTracker(filter) }
+    player.Edit(fn(&state playerState) void capture(&tracker, fallback) {
+        state.levelFallback = fallback
+        state.tracker = replace tracker with .None
+    })
+    discard element.SetElement("audio-filter", filter)
+}
+
+/// Turns the trimming of silence and the voice boost on or off, going on from the same place when an episode is loaded.
+fn SetEffects(trim bool, boost bool, reload bool) void {
+    const element = playbin() else { return }
+    if player.With(fn(state playerState) bool capture(trim, boost) { state.trim == trim && state.boost == boost }) return
+    if !HasEpisode() || !reload {
+        player.Edit(fn(&state playerState) void capture(trim, boost) {
+            state.trim = trim
+            state.boost = boost
+        })
+        discard element.SetState(.Null)
+        installEffects()
+        return
+    }
+    const at = rawPosition()
+    const resume = wantsPlaying() || PhaseIs(.Playing)
+    const current = element.Text("current-uri") else { "" }
+    const asked = element.Text("uri") else { "" }
+    const uri = if current != "" { current } else { asked }
+    player.Edit(fn(&state playerState) void capture(trim, boost) {
+        state.trim = trim
+        state.boost = boost
+    })
+    discard element.SetState(.Null)
+    installEffects()
+    player.Edit(fn(&state playerState) void capture(at, resume) {
+        state.prerolled = false
+        state.running = false
+        state.buffering = false
+        state.lastPosition = at
+        state.pendingSeek = at
+        state.wantPlaying = resume
+    })
+    if uri != "" { discard element.SetText("uri", uri) }
+    setPhase(.Loading)
+    if !element.SetState(.Paused) { failPlayer(tr("Couldn't open the episode.")) }
+}
+
+/// Loads an episode from an address and starts it where it was left.
+fn OpenEpisode(episode podcasts.Episode, uri String, autoplay bool) void {
+    const element = playbin() else {
+        announce(.Failed(tr("No audio playback: the GStreamer playbin element is missing.")))
+        return
+    }
+    discard element.SetState(.Null)
+    const same = IsCurrent(episode.Id())
+    const start = if episode.Duration > 0 && episode.Position >= episode.Duration - 5 { 0 } else { episode.Position }
+    player.Edit(fn(&state playerState) void capture(episode, start, autoplay) {
+        state.episode = .Some(episode.Clone())
+        state.prerolled = false
+        state.running = false
+        state.buffering = false
+        state.lastPosition = i64.From(start) * media.MediaSecond()
+        state.pendingSeek = if start > 0 || state.rate != 1.0 { state.lastPosition } else { -1 }
+        state.wantPlaying = autoplay
+    })
+    if !same { announce(.Episode) }
+    discard element.SetText("uri", uri)
+    setPhase(.Loading)
+    if !element.SetState(.Paused) { failPlayer(tr("Couldn't open the episode.")) }
+}
+
+fn isPrerolled() bool { player.With(fn(state playerState) bool { state.prerolled }) }
+
+fn isBuffering() bool { player.With(fn(state playerState) bool { state.buffering }) }
+
+fn seekWaits() bool { player.With(fn(state playerState) bool { state.pendingSeek >= 0 }) }
+
+fn PlayPlayer() void {
+    const element = playbin() else { return }
+    if !HasEpisode() return
+    player.Edit(fn(&state playerState) void { state.wantPlaying = true })
+    if !isPrerolled() || isBuffering() {
+        setPhase(.Loading)
+        if !isPrerolled() { discard element.SetState(.Paused) }
+        return
+    }
+    discard element.SetState(.Playing)
+}
+
+fn PausePlayer() void {
+    const element = playbin() else { return }
+    if !HasEpisode() return
+    discard rawPosition()
+    player.Edit(fn(&state playerState) void { state.wantPlaying = false })
+    discard element.SetState(.Paused)
+    setPhase(.Paused)
+}
+
+fn TogglePlayer() void { if PlayerPlaying() { PausePlayer() } else { PlayPlayer() } }
+
+/// Stops and unloads the episode.
+fn StopPlayer() void {
+    discard turn(.Null)
+    const had = HasEpisode()
+    player.Edit(fn(&state playerState) void {
+        state.wantPlaying = false
+        state.prerolled = false
+        state.running = false
+        state.episode = .None
+    })
+    if had { announce(.Episode) }
+    setPhase(.Stopped)
+}
+
+fn trackedPosition(tracker Option<media.InputTracker>) i64 {
+    match tracker {
+        Some(found): found.Position()
+        None: -1
+    }
+}
+
+fn measuredPosition() i64 {
+    if player.With(fn(state playerState) bool { state.trim && !state.levelFallback }) {
+        return player.With(fn(state playerState) i64 { trackedPosition(state.tracker) })
+    }
+    const element = playbin() else { return -1 }
+    const at = element.Position() else { return -1 }
+    at
+}
+
+fn lastPosition() i64 { player.With(fn(state playerState) i64 { state.lastPosition }) }
+
+/// The position in nanoseconds, or the last one known.
+fn rawPosition() i64 {
+    if !isPrerolled() || seekWaits() return lastPosition()
+    const at = measuredPosition()
+    if at >= 0 { player.Edit(fn(&state playerState) void capture(at) { state.lastPosition = at }) }
+    lastPosition()
+}
+
+fn seconds(nanoseconds i64) i32 {
+    const whole = i32.From(nanoseconds / media.MediaSecond()) else { return 0 }
+    whole
+}
+
+/// The position in seconds.
+fn PlayerPosition() i32 { seconds(rawPosition()) }
+
+/// The position in microseconds.
+fn PlayerMoment() i64 { rawPosition() / 1000 }
+
+/// The length in seconds, from the feed until the file tells it.
+fn PlayerDuration() i32 {
+    const known = match CurrentEpisode() {
+        Some(episode): episode.Duration
+        None: 0
+    }
+    if !isPrerolled() return known
+    const element = playbin() else { return known }
+    const length = element.Duration() else { return known }
+    if length > 0 { seconds(length) } else { known }
+}
+
+/// Goes to a second of the episode.
+fn SeekTo(second i32) void {
+    if !HasEpisode() return
+    const length = PlayerDuration()
+    var wanted = if second > 0 { second } else { 0 }
+    if length > 0 && wanted > length - 1 { wanted = if length > 1 { length - 1 } else { 0 } }
+    const target = i64.From(wanted) * media.MediaSecond()
+    const ready = isPrerolled()
+    player.Edit(fn(&state playerState) void capture(target, ready) {
+        state.lastPosition = target
+        if !ready { state.pendingSeek = target }
+    })
+    if ready { seekElement(target) }
+    announce(.Seeked(target / 1000))
+    announce(.Tick)
+}
+
+fn SkipPlayer(delta i32) void { SeekTo(PlayerPosition() + delta) }
+
+/// Sets the speed the next episode opens with.
+fn PresetRate(rate f64) void { setRate(rate) }
+
+/// Changes the speed, also of the episode that plays.
+fn ChangeRate(rate f64) void {
+    setRate(rate)
+    if !HasEpisode() return
+    if isPrerolled() {
+        seekElement(rawPosition())
+        return
+    }
+    player.Edit(fn(&state playerState) void { state.pendingSeek = state.lastPosition })
+}
+
+fn resetTracker(tracker Option<media.InputTracker>) void {
+    match tracker {
+        Some(found): { found.Reset() }
+        None: {}
+    }
+}
+
+fn seekElement(target i64) void {
+    const element = playbin() else { return }
+    player.Edit(fn(&state playerState) void {
+        resetTracker(state.tracker)
+        state.skipper.Reset()
+    })
+    discard element.Seek(PlayerRate(), media.SeekFlush() | media.SeekAccurate(), target, -1)
+}
+
+fn readLevel(message media.Message) void {
+    const level = media.LevelOf(message) else { return }
+    if level.RmsDb <= -700.0 return
+    const loudest = reals.Larger(level.RmsDb, -200.0)
+    const at = rawPosition()
+    const target = player.Edit(fn(&state playerState) i64 capture(loudest, at) { state.skipper.Feed(loudest, at) })
+    if target < 0 return
+    const length = PlayerDuration()
+    if length > 0 && target >= i64.From(length - 1) * media.MediaSecond() return
+    player.Edit(fn(&state playerState) void capture(target) { state.lastPosition = target })
+    seekElement(target)
+}
+
+fn failPlayer(message String) void {
+    discard turn(.Null)
+    player.Edit(fn(&state playerState) void {
+        state.wantPlaying = false
+        state.prerolled = false
+        state.running = false
+    })
+    setPhase(.Stopped)
+    announce(.Failed(text.Copy(message)))
+}
+
+fn readMessage(message media.Message) void {
+    const name = message.Name()
+    if name == "async-done" {
+        finishPreroll()
+        return
+    }
+    if name == "buffering" {
+        readBuffering(message.Percent())
+        return
+    }
+    if name == "state-changed" {
+        readState(message)
+        return
+    }
+    if name == "element" {
+        if PhaseIs(.Playing) && player.With(fn(state playerState) bool { state.levelFallback }) { readLevel(message) }
+        return
+    }
+    if name == "eos" {
+        finishEpisode()
+        return
+    }
+    if name == "error" { failPlayer(describeError(message)) }
+}
+
+fn finishPreroll() void {
+    const pending = player.Edit(fn(&state playerState) i64 {
+        state.prerolled = true
+        const target = state.pendingSeek
+        state.pendingSeek = -1
+        target
+    })
+    if pending >= 0 {
+        seekElement(pending)
+        return
+    }
+    if wantsPlaying() {
+        if !isBuffering() { discard turn(.Playing) }
+    } else {
+        setPhase(.Paused)
+    }
+    announce(.Tick)
+}
+
+fn setBuffering(on bool) void { player.Edit(fn(&state playerState) void capture(on) { state.buffering = on }) }
+
+fn readBuffering(percent i32) void {
+    const buffering = isBuffering()
+    if percent < 100 && !buffering {
+        setBuffering(true)
+        if wantsPlaying() && isPrerolled() {
+            discard turn(.Paused)
+            setPhase(.Loading)
+        }
+        return
+    }
+    if percent < 100 || !buffering return
+    setBuffering(false)
+    if wantsPlaying() && isPrerolled() && !seekWaits() { discard turn(.Playing) }
+}
+
+fn readState(message media.Message) void {
+    const element = playbin() else { return }
+    if !message.From(element) return
+    const running = match message.NewState() {
+        Playing: true
+        _: false
+    }
+    const was = player.Edit(fn(&state playerState) bool capture(running) {
+        const before = state.running
+        state.running = running
+        before
+    })
+    if running {
+        setPhase(.Playing)
+        return
+    }
+    match message.NewState() {
+        Paused: { if was { setPhase(if wantsPlaying() { PlayState.Loading } else { PlayState.Paused }) } }
+        _: {}
+    }
+}
+
+fn finishEpisode() void {
+    const heard = CurrentEpisode()
+    discard turn(.Null)
+    player.Edit(fn(&state playerState) void {
+        state.wantPlaying = false
+        state.prerolled = false
+        state.running = false
+    })
+    setPhase(.Stopped)
+    player.Edit(fn(&state playerState) void { state.episode = .None })
+    const episode = heard else { return }
+    announce(.Episode)
+    announce(.Finished(episode))
+}
+
+fn describeError(message media.Message) String {
+    const problem = message.Problem()
+    match media.ErrorDomainOf(message) {
+        Resource: {
+            if !sinty.NetworkAvailable() return tr("Offline. Downloaded episodes still play.")
+            i18n.Fill1(tr("Can't load the episode: %s"), problem.Text)
+        }
+        Stream: i18n.Fill1(tr("This episode cannot be played: %s"), problem.Text)
+        Core: i18n.Fill1(tr("This episode cannot be played: %s"), problem.Text)
+        _: text.Copy(problem.Text)
+    }
+}

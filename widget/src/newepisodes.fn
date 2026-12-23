@@ -1,0 +1,276 @@
+package podcastswidget
+
+import podcasts
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn words(message String) String { gio.Dgettext("singularity-podcasts", message) }
+
+fn counted(one String, many String, count i32) String {
+    const plural = u64.From(count) else { 0 }
+    texts.Replace(gio.Dngettext("singularity-podcasts", one, many, plural), "%d", format.I32(count))
+}
+
+fn coverSize() i32 { 44 }
+
+/// The height each card was last fitted to.
+@threadlocal
+var heights col.Map<i32> = col.NewMap<i32>()
+
+fn sizes() col.Vec<sinty.WidgetSize> {
+    var list = col.NewVec<sinty.WidgetSize>()
+    list.Push(sinty.NewWidgetSize(2, 2))
+    list.Push(sinty.NewWidgetSize(4, 2))
+    list.Push(sinty.NewWidgetSize(4, 4))
+    list
+}
+
+/// Offers the new episodes to the overview.
+fn NewEpisodesProvider() sinty.OverviewWidgetProvider {
+    sinty.NewOverviewWidgetProvider("podcasts.new-episodes", "dev.sinty.podcasts", words("New Episodes"), "dev.sinty.podcasts", sizes(),
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            discard config
+            newCard(size)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        })
+}
+
+struct episodesCard {
+    list sit.Box
+    empty sit.Label
+    limit i32
+}
+
+fn newCard(size sinty.WidgetSize) sit.WidgetRef {
+    const root = sit.NewBox(.Vertical, 6)
+    root.AddCssClass("overview-widget-card")
+    root.SetHexpand(true)
+    root.SetVexpand(true)
+    const header = sit.NewLabel(words("New Episodes"))
+    header.AddCssClass("heading")
+    header.SetHalign(.Start)
+    header.SetMarginStart(14)
+    header.SetMarginTop(10)
+    root.Append(header)
+    const list = sit.NewBox(.Vertical, 4)
+    list.SetMarginStart(8)
+    list.SetMarginEnd(8)
+    list.SetMarginBottom(8)
+    list.SetVexpand(true)
+    root.Append(list)
+    const empty = sit.NewLabel(words("No new episodes."))
+    empty.AddCssClass("dim-label")
+    empty.SetWrap(true)
+    empty.SetJustify(.Center)
+    empty.SetVexpand(true)
+    empty.SetMarginStart(14)
+    empty.SetMarginEnd(14)
+    root.Append(empty)
+    const card = episodesCard { list = list empty = empty limit = if size.H >= 4 { 12 } else { 6 } }
+    const watch = sinty.WatchPath(podcasts.DataFile("library.json"), false, fn(path String, other String, event sinty.FileEvent) void capture(card) {
+        discard path
+        discard other
+        match event {
+            ChangesDone: { refresh(card) }
+            Created: { refresh(card) }
+            Deleted: { refresh(card) }
+            _: {}
+        }
+    })
+    const key = sinty.WidgetKey(root)
+    discard root.OnAllocated(fn() void capture(card, root, $key) {
+        const height = root.GetHeight()
+        const known = heights.Edit(fn(&kept col.Map<i32>) bool capture(key, height) {
+            var last = -1
+            discard kept.Visit(key, fn(value i32) void capture(&last) { last = value })
+            kept.Set(key, height)
+            last == height
+        })
+        if !known { fitSoon(card) }
+    })
+    refresh(card)
+    const gone = sinty.WidgetKey(root)
+    discard root.OnDestroy(fn() void capture(watch, $gone) {
+        heights.Edit(fn(&kept col.Map<i32>) void capture(gone) { discard kept.Remove(gone) })
+        match watch {
+            Some(running): { running.Stop() }
+            None: {}
+        }
+    })
+    root.AsWidget()
+}
+
+fn fitSoon(card episodesCard) void {
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(card) {
+        fitRows(card)
+        false
+    })
+}
+
+/// Hides the rows the card has no room for.
+fn fitRows(card episodesCard) void {
+    if !card.list.IsAlive() return
+    const room = card.list.GetHeight()
+    if room <= 0 return
+    var used = 0
+    var full = false
+    var child = card.list.GetFirstChild()
+    while true {
+        const row = match child {
+            Some(found): found
+            None: { break }
+        }
+        const height = row.Measure(.Vertical, card.list.GetWidth()).Natural
+        const fits = !full && used + height <= room
+        if fits { used += height + 4 } else { full = true }
+        row.SetChildVisible(fits)
+        child = row.GetNextSibling()
+    }
+}
+
+/// An episode that was not heard, and the show it is from.
+struct newEpisode implements col.Cloner<newEpisode> {
+    episode podcasts.Episode
+    showTitle String
+    showImage String
+
+    fn Clone(self) newEpisode {
+        newEpisode { episode = self.episode.Clone() showTitle = text.Copy(self.showTitle) showImage = text.Copy(self.showImage) }
+    }
+}
+
+fn newEpisodes(limit i32) col.Vec<newEpisode> {
+    const library = podcasts.OpenLibrary(podcasts.DataFile("library.json"))
+    var all = col.NewVec<newEpisode>()
+    library.Shows.Each(fn(at i32, show podcasts.Show) void capture(&all) {
+        discard at
+        if show.FeedUrl == "" return
+        show.Episodes.Each(fn(place i32, episode podcasts.Episode) void capture(&all, show) {
+            discard place
+            if episode.Played || episode.Position > 0 return
+            all.Push(newEpisode { episode = episode.Clone() showTitle = text.Copy(show.Title) showImage = text.Copy(show.ImageUrl) })
+        })
+    })
+    var newest = col.NewVec<newEpisode>()
+    while newest.Len() < limit {
+        const place = newestOf(all)
+        if place < 0 break
+        newest.Push(col.At(all, place))
+        discard all.RemoveAt(place)
+    }
+    newest
+}
+
+fn newestOf(list col.Vec<newEpisode>) i32 {
+    var best = -1
+    var stamp i64 = 0
+    list.Each(fn(at i32, item newEpisode) void capture(&best, &stamp) {
+        if best >= 0 && item.episode.Published <= stamp return
+        best = at
+        stamp = item.episode.Published
+    })
+    best
+}
+
+fn refresh(card episodesCard) void {
+    if !card.list.IsAlive() return
+    while true {
+        const child = card.list.GetFirstChild() else { break }
+        card.list.Remove(child)
+    }
+    const episodes = newEpisodes(card.limit)
+    card.empty.SetVisible(episodes.Len() == 0)
+    card.list.SetVisible(episodes.Len() > 0)
+    episodes.Each(fn(at i32, item newEpisode) void capture(card) {
+        discard at
+        card.list.Append(episodeTile(item))
+    })
+    fitSoon(card)
+}
+
+fn tileLabel(value String, class String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetXalign(0.0)
+    label.SetEllipsize(.End)
+    label.AddCssClass(class)
+    label
+}
+
+fn episodeTile(item newEpisode) sit.Button {
+    const button = sit.NewButton()
+    button.AddCssClass("flat")
+    button.AddCssClass("overview-widget-tile")
+    button.SetTooltipText(texts.Replace(words("Play %s"), "%s", item.episode.Title))
+    const row = sit.NewBox(.Horizontal, 10)
+    row.Append(cover(item))
+    const lines = sit.NewBox(.Vertical, 2)
+    lines.SetValign(.Center)
+    lines.SetHexpand(true)
+    lines.Append(tileLabel(item.episode.Title, "heading"))
+    const length = lengthText(item.episode.Duration)
+    const gap = if item.showTitle != "" && length != "" { " · " } else { "" }
+    const about = tileLabel(item.showTitle + gap + length, "caption")
+    about.AddCssClass("dim-label")
+    lines.Append(about)
+    row.Append(lines)
+    button.SetChild(row)
+    const target = item.episode.ShowUrl + "\n" + item.episode.Key()
+    discard button.OnClicked(fn() void capture($target) { play(target) })
+    button
+}
+
+fn lengthText(seconds i32) String {
+    if seconds <= 0 return ""
+    const minutes = (seconds + 30) / 60
+    if minutes < 60 return counted("%d min", "%d min", if minutes > 1 { minutes } else { 1 })
+    const hours = minutes / 60
+    const left = minutes % 60
+    if left == 0 return counted("%d hr", "%d hr", hours)
+    const parts = texts.Cut(words("%d hr %d min"), "%d")
+    parts.Before + format.I32(hours) + texts.Replace(parts.After, "%d", format.I32(left))
+}
+
+fn cover(item newEpisode) sit.Image {
+    const image = sit.NewImageFromIconName("dev.sinty.podcasts")
+    image.SetPixelSize(coverSize())
+    if !showCover(image, item.episode.ImageUrl) { discard showCover(image, item.showImage) }
+    image
+}
+
+fn showCover(image sit.Image, url String) bool {
+    if url == "" return false
+    const folder = gio.BuildFilename(gio.XdgUserCacheDir(), "singularity-podcasts/artwork")
+    const file = gio.BuildFilename(folder, gio.ComputeChecksumForString(.Md5, url) + ".png")
+    if !gio.FileTest(file, gio.FileTestExists()) return false
+    match sinty.LoadScaledTexture(file, coverSize(), coverSize(), true) {
+        Ok(texture): {
+            image.SetFromPaintable(texture)
+            return true
+        }
+        Err(problem): { discard problem }
+    }
+    false
+}
+
+fn play(target String) void {
+    const bus = sinty.SessionBus() else { return }
+    var values = sinty.NewVariantBuilder("av")
+    values.Add(sinty.VariantBoxed(sinty.VariantText(target)))
+    var platform = sinty.NewVariantBuilder("a{sv}")
+    const parameters = sinty.VariantTuple3(sinty.VariantText("play-episode"), values.End(), platform.End())
+    bus.Call("dev.sinty.podcasts", "/dev/sinty/podcasts", "org.freedesktop.Application", "ActivateAction", parameters, 10000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            if problem != "" { gio.Warning("singularity-podcasts", "podcasts widget: " + problem) }
+        })
+}

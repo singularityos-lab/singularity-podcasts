@@ -1,0 +1,70 @@
+package podcasts
+
+import reals
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn twoDigits(value i64) String { if value < 10 { "0" + format.I64(value) } else { format.I64(value) } }
+
+/// Writes a time such as 1:02:03 or 2:05.
+fn Clock(seconds i64) String {
+    const left i64 = if seconds > 0 { seconds } else { 0 }
+    const hours = left / 3600
+    const minutes = left % 3600 / 60
+    if hours > 0 return format.I64(hours) + ":" + twoDigits(minutes) + ":" + twoDigits(left % 60)
+    format.I64(minutes) + ":" + twoDigits(left % 60)
+}
+
+/// Writes a length such as 1 hr 2 min.
+fn LengthText(seconds i32) String {
+    if seconds <= 0 return ""
+    const minutes = (seconds + 30) / 60
+    if minutes < 1 return tr("Under a minute")
+    if minutes < 60 return i18n.Fill1(trN("%d min", "%d min", minutes), format.I32(minutes))
+    const hours = minutes / 60
+    const rest = minutes % 60
+    if rest == 0 return i18n.Fill1(trN("%d hr", "%d hr", hours), format.I32(hours))
+    i18n.Fill2(tr("%d hr %d min"), format.I32(hours), format.I32(rest))
+}
+
+fn RemainingText(seconds i32) String {
+    if seconds <= 0 return ""
+    i18n.Fill1(tr("%s left"), LengthText(seconds))
+}
+
+/// Writes a speed such as 1.25x.
+fn SpeedText(rate f64) String {
+    var value = reals.Fixed(rate, 2)
+    while text.EndsWith(value, "0") { value = texts.Slice(value, 0, text.ByteLen(value) - 1) }
+    if text.EndsWith(value, ".") { value = texts.Slice(value, 0, text.ByteLen(value) - 1) }
+    value + "x"
+}
+
+/// Writes when an episode came out, counting from now.
+fn DateText(stamp i64) String {
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    DateTextAt(stamp, now)
+}
+
+fn dayOf(moment gio.DateTime) Option<gio.DateTime> {
+    gio.NewDateTimeLocal(moment.GetYear(), moment.GetMonth(), moment.GetDayOfMonth(), 0, 0, 0.0)
+}
+
+fn DateTextAt(stamp i64, moment gio.DateTime) String {
+    if stamp <= 0 return ""
+    const now = moment.ToLocal() else { return "" }
+    const date = gio.NewDateTimeFromUnixLocal(stamp) else { return "" }
+    const today = dayOf(now) else { return "" }
+    const day = dayOf(date) else { return "" }
+    const distance = today.Difference(day) / 86400000000
+    if distance == 0 return tr("Today")
+    if distance == 1 return tr("Yesterday")
+    var pattern = "%-d %B %Y"
+    if date.GetYear() == now.GetYear() { pattern = "%-d %B" }
+    if distance > 1 && distance < 7 { pattern = "%A" }
+    const written = date.Format(pattern) else { return "" }
+    written
+}

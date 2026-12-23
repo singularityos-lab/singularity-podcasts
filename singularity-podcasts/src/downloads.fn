@@ -1,0 +1,169 @@
+package main
+
+import podcasts
+import sinty
+import sinty.collections as col
+import sit
+import std.concurrent
+import std.text
+
+/// What happens to a download.
+enum DownloadEvent {
+    Progress
+    /// The episode and what went wrong, empty when nothing did.
+    Finished(DownloadResult)
+}
+
+struct DownloadResult {
+    Episode podcasts.Episode
+    Problem String
+}
+
+struct downloadRecord {
+    source concurrent.CancellationSource
+    done f64
+    episode podcasts.Episode
+}
+
+struct downloadState {
+    active col.Map<downloadRecord>
+    listeners col.Vec<sinty.Callback<DownloadEvent>>
+}
+
+@threadlocal
+var downloads downloadState = downloadState {
+    active = col.NewMap<downloadRecord>() listeners = col.NewVec<sinty.Callback<DownloadEvent>>()
+}
+
+fn downloadKey(id podcasts.EpisodeId) String { id.Show + "\n" + id.Key }
+
+/// Calls a handler for every step of every download.
+fn OnDownload($handler fn(DownloadEvent) void) void {
+    var pending Option<sinty.Callback<DownloadEvent>> = .Some(sinty.NewCallback<DownloadEvent>($handler))
+    downloads.Edit(fn(&state downloadState) void capture(&pending) {
+        const callback = replace pending with .None else { return }
+        state.listeners.Push($callback)
+    })
+}
+
+fn tellDownload(event DownloadEvent) void {
+    const listeners = downloads.With(fn(state downloadState) col.Vec<sinty.Callback<DownloadEvent>> {
+        var copies = col.NewVec<sinty.Callback<DownloadEvent>>()
+        state.listeners.Each(fn(at i32, callback sinty.Callback<DownloadEvent>) void capture(&copies) {
+            discard at
+            copies.Push(callback.Clone())
+        })
+        copies
+    })
+    listeners.Each(fn(at i32, callback sinty.Callback<DownloadEvent>) void capture(event) {
+        discard at
+        callback.Call(event)
+    })
+}
+
+fn IsDownloading(id podcasts.EpisodeId) bool {
+    const key = downloadKey(id)
+    downloads.With(fn(state downloadState) bool capture(key) { state.active.Has(key) })
+}
+
+/// The share of an episode already here, or -1.
+fn DownloadFraction(id podcasts.EpisodeId) f64 {
+    const key = downloadKey(id)
+    downloads.With(fn(state downloadState) f64 capture(key) {
+        var done = -1.0
+        discard state.active.Visit(key, fn(record downloadRecord) void capture(&done) { done = record.done })
+        done
+    })
+}
+
+/// The episodes on their way.
+fn ActiveDownloads() col.Vec<podcasts.Episode> {
+    downloads.With(fn(state downloadState) col.Vec<podcasts.Episode> {
+        var list = col.NewVec<podcasts.Episode>()
+        state.active.Each(fn(key String, record downloadRecord) void capture(&list) {
+            discard key
+            list.Push(record.episode.Clone())
+        })
+        list
+    })
+}
+
+fn CancelDownload(id podcasts.EpisodeId) void {
+    const key = downloadKey(id)
+    downloads.With(fn(state downloadState) void capture(key) {
+        discard state.active.Visit(key, fn(record downloadRecord) void { record.source.Cancel() })
+    })
+}
+
+fn CancelDownloads() void {
+    downloads.With(fn(state downloadState) void {
+        state.active.Each(fn(key String, record downloadRecord) void {
+            discard key
+            record.source.Cancel()
+        })
+    })
+}
+
+fn noteProgress(key String, share f64) void {
+    const known = downloads.Edit(fn(&state downloadState) bool capture(key, share) {
+        state.active.Edit(key, fn(&record downloadRecord) void capture(share) { record.done = share })
+    })
+    if known { tellDownload(.Progress) }
+}
+
+/// Saves an episode on this computer.
+fn StartDownload(episode podcasts.Episode) void {
+    const id = episode.Id()
+    if IsDownloading(id) || episode.IsDownloaded() || episode.AudioUrl == "" return
+    const key = downloadKey(id)
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    var pending Option<downloadRecord> = .Some(downloadRecord { source = source done = 0.0 episode = episode.Clone() })
+    downloads.Edit(fn(&state downloadState) void capture(key, &pending) {
+        const record = replace pending with .None else { return }
+        state.active.Set(key, $record)
+    })
+    tellDownload(.Progress)
+    const url = text.Copy(episode.AudioUrl)
+    const target = podcasts.DownloadTarget(podcasts.DownloadFolder(), episode)
+    const saved = text.Copy(target)
+    const size = episode.Size
+    const asked = episode.Clone()
+    const dispatcher = sit.GetUiDispatcher()
+    discard sinty.RunCancellable<Result<void, podcasts.NetError>>(
+        token,
+        fn(stop concurrent.Cancellation) Result<void, podcasts.NetError> capture($url, $target, $key, $dispatcher, size) {
+            podcasts.DownloadFile(url, target, size, stop, fn(share f64) void capture(key, dispatcher) {
+                const name = text.Copy(key)
+                dispatcher.Post(fn() void capture($name, share) { noteProgress(name, share) })
+            })
+        },
+        fn(outcome Result<void, podcasts.NetError>) void capture($asked, $saved) { finishDownload(asked, saved, outcome) }
+    )
+}
+
+fn finishDownload(episode podcasts.Episode, target String, outcome Result<void, podcasts.NetError>) void {
+    const id = episode.Id()
+    var problem = ""
+    match outcome {
+        Ok: { keepDownload(id, target) }
+        Err(failure): { if !podcasts.WasCancelled(failure) { problem = podcasts.NetErrorText(failure) } }
+    }
+    const key = downloadKey(id)
+    downloads.Edit(fn(&state downloadState) void capture(key) { discard state.active.Remove(key) })
+    tellDownload(.Progress)
+    const shown = match FindEpisode(id) {
+        Some(found): found
+        None: episode.Clone()
+    }
+    tellDownload(.Finished(DownloadResult { Episode = shown Problem = problem }))
+}
+
+fn keepDownload(id podcasts.EpisodeId, target String) void {
+    if !HasShow(id.Show) {
+        discard sinty.RemoveFile(target)
+        return
+    }
+    EditEpisode(id, fn(&episode podcasts.Episode) void capture(target) { episode.DownloadPath = text.Copy(target) })
+    SaveLibrary()
+}

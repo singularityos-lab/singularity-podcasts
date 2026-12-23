@@ -1,0 +1,173 @@
+package podcasts
+
+import reals
+import sinty
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+extern c fn nativeWrite(block *const void, size usize, count usize, stream *void) usize as fwrite
+
+/// The folder the downloaded episodes are kept in.
+fn DownloadFolder() String {
+    gio.BuildFilename(gio.XdgUserCacheDir(), "singularity-podcasts/episodes")
+}
+
+/// The file name extension an episode is saved with.
+fn DownloadExtension(audioUrl String, mime String) String {
+    const name = gio.PathBasename(texts.Cut(audioUrl, "?").Before)
+    const parts = texts.Split(name, 46)
+    if parts.Len() > 1 && text.ByteLen(name) > text.ByteLen(parts.At(parts.Len() - 1)) + 1 {
+        const extension = texts.Lower(parts.At(parts.Len() - 1))
+        const size = text.ByteLen(extension)
+        if size >= 2 && size <= 4 return extension
+    }
+    if mime == "audio/ogg" return "ogg"
+    if mime == "audio/opus" return "opus"
+    if mime == "audio/x-m4a" || mime == "audio/mp4" return "m4a"
+    if mime == "video/mp4" return "mp4"
+    "mp3"
+}
+
+/// The file an episode is saved in.
+fn DownloadTarget(folder String, episode Episode) String {
+    const name = gio.ComputeChecksumForString(.Md5, episode.Id().Text())
+    gio.BuildFilename(folder, name + "." + DownloadExtension(episode.AudioUrl, episode.Mime))
+}
+
+struct fileSink {
+    stream u64
+    done u64
+
+    fn Write(&self, piece bytes.Bytes) bool {
+        const size = piece.Len() else { return false }
+        if size == 0 return true
+        const count = usize.From(size)
+        var written = false
+        // SAFETY: the stream is open, the block holds size bytes and is freed once.
+        unsafe {
+            const block = nativeMalloc(count)
+            if isNull(block) return false
+            match piece.CopyToRaw(pointerCast<*u8>(block), size) {
+                Ok: {
+                    const stream = pointerFromAddress<*void>(usize.From(self.stream))
+                    written = nativeWrite(pointerCast<*const void>(block), 1, count, stream) == count
+                }
+                Err(_): {}
+            }
+            nativeFree(block)
+        }
+        if written { self.done += size }
+        written
+    }
+
+    fn Close(&self) bool {
+        if self.stream == 0 return false
+        const stream = self.stream
+        self.stream = 0
+        // SAFETY: the stream is open and closed once here.
+        unsafe { return nativeClose(pointerFromAddress<*void>(usize.From(stream))) == 0 }
+    }
+
+    fn drop(&self) void { discard self.Close() }
+}
+
+fn openSink(path String) Option<fileSink> {
+    gio.FileSetContentsFull(path, bytes.FromText(""), 0, 384) else { return .None }
+    const name = texts.NewCText(path)
+    const mode = texts.NewCText("wbe")
+    var address u64 = 0
+    // SAFETY: both names outlive the call; the sink closes the stream.
+    unsafe {
+        const stream = nativeOpen(name.Pointer(), mode.Pointer())
+        if isNull(stream) return .None
+        address = u64.From(pointerAddress(stream))
+    }
+    .Some(fileSink { stream = address done = 0 })
+}
+
+fn fraction(done u64, total i64) f64 {
+    const whole = u64.From(total) else { return -1.0 }
+    if whole == 0 return -1.0
+    reals.Smaller(reals.OfUnsigned(done) / reals.OfUnsigned(whole), 1.0)
+}
+
+/// Saves an episode in a file, telling the share done each time it grows by half a percent. Blocks.
+fn DownloadFile(
+    url String,
+    target String,
+    expected i64,
+    stop concurrent.Cancellation,
+    report fn(f64) void
+) Result<void, NetError> {
+    if !isWebAddress(url) return .Err(.Failed(tr("The episode address is not valid.")))
+    discard gio.MkdirWithParents(gio.PathDirname(target), 448)
+    const part = target + ".part"
+    match saveInto(url, part, expected, stop, report) {
+        Ok: {}
+        Err(problem): {
+            discard gio.Unlink(part)
+            return .Err(problem)
+        }
+    }
+    if gio.Rename(part, target) == 0 return .Ok
+    discard gio.Unlink(part)
+    .Err(.Failed(tr("Couldn't save the episode.")))
+}
+
+fn saveInto(
+    url String,
+    part String,
+    expected i64,
+    stop concurrent.Cancellation,
+    report fn(f64) void
+) Result<void, NetError> {
+    const created = sinty.NewHttpRequest("GET", url, bytes.FromText(""), 30, 1099511627776) else problem {
+        return .Err(.Failed(problem))
+    }
+    var request = created
+    request.SetHeader("User-Agent", UserAgent()) else { return .Err(.Failed("The request is not valid")) }
+    const opened = openSink(part) else { return .Err(.Failed(tr("Couldn't save the episode."))) }
+    var sink = opened
+    var status = 0
+    var last = 0.0
+    var broken = false
+    const outcome = sinty.HttpStream($request, stop,
+        fn(head sinty.HttpHead) Result<bool, String> capture(&status) {
+            status = head.Status
+            .Ok(head.Status >= 200 && head.Status < 300)
+        },
+        fn(piece bytes.Bytes, progress sinty.HttpProgress) Result<void, String> capture(&sink, &last, &broken, expected, report) {
+            if !sink.Write(piece) {
+                broken = true
+                return .Err("Could not write")
+            }
+            const told = progress.Length else { 0 }
+            const total = if told > 0 { reals.Whole(reals.OfUnsigned(told)) } else { expected }
+            const share = fraction(sink.done, total)
+            if share - last > 0.005 {
+                last = share
+                report(share)
+            }
+            .Ok
+        }
+    )
+    const problem = match outcome {
+        Ok(_): ""
+        Err(found): friendly(found)
+    }
+    if stop.IsRequested() return .Err(.Cancelled)
+    if broken return .Err(.Failed(tr("Couldn't save the episode.")))
+    if problem != "" return .Err(.Failed(problem))
+    if status < 200 || status >= 300 {
+        return .Err(.Failed(i18n.Fill1(tr("Server error (HTTP %u)."), format.I32(status))))
+    }
+    const done = sink.done
+    if !sink.Close() return .Err(.Failed(tr("Couldn't save the episode.")))
+    if done == 0 return .Err(.Failed(tr("The server returned an empty file.")))
+    .Ok
+}

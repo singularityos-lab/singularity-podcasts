@@ -1,0 +1,259 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+/// The longest side of a kept picture, in pixels.
+fn artworkSide() i32 { 360 }
+
+fn artworkParallel() i32 { 4 }
+
+/// Seconds a kept picture stays fresh.
+fn artworkAge() i64 { 2592000 }
+
+struct artworkState {
+    folder String
+    textures col.Map<sit.Texture>
+    pending col.Map<bool>
+    failed col.Map<bool>
+    running i32
+    queue texts.List
+    views col.Map<artworkRecord>
+    serial u64
+}
+
+struct artworkRecord {
+    url String
+    texture Option<sit.Texture>
+    widget sinty.CustomWidget
+}
+
+@threadlocal
+var artworks artworkState = artworkState {
+    folder = "" textures = col.NewMap<sit.Texture>() pending = col.NewMap<bool>() failed = col.NewMap<bool>() running = 0
+    queue = texts.NewList() views = col.NewMap<artworkRecord>() serial = 0
+}
+
+/// Makes the folder that keeps the pictures.
+fn OpenArtwork() void {
+    const folder = gio.BuildFilename(gio.XdgUserCacheDir(), "singularity-podcasts/artwork")
+    discard gio.MkdirWithParents(folder, 448)
+    artworks.Edit(fn(&state artworkState) void capture(folder) { state.folder = text.Copy(folder) })
+}
+
+/// The file that keeps the picture of an address.
+fn ArtworkFile(url String) String {
+    const folder = artworks.With(fn(state artworkState) String { text.Copy(state.folder) })
+    gio.BuildFilename(folder, gio.ComputeChecksumForString(.Md5, url) + ".png")
+}
+
+/// The picture of an address when it is already loaded.
+fn PeekArtwork(url String) Option<sit.Texture> {
+    artworks.With(fn(state artworkState) Option<sit.Texture> capture(url) {
+        var found Option<sit.Texture> = .None
+        discard state.textures.Visit(url, fn(texture sit.Texture) void capture(&found) { found = .Some(texture) })
+        found
+    })
+}
+
+/// Allows another try for the pictures that did not load.
+fn RetryFailedArtwork() void { artworks.Edit(fn(&state artworkState) void { state.failed.Clear() }) }
+
+fn requestArtwork(url String) void {
+    if url == "" return
+    const added = artworks.Edit(fn(&state artworkState) bool capture(url) {
+        if state.textures.Has(url) || state.pending.Has(url) || state.failed.Has(url) return false
+        state.pending.Set(url, true)
+        state.queue.Append(text.Copy(url))
+        true
+    })
+    if added { startArtwork() }
+}
+
+fn startArtwork() void {
+    while true {
+        const next = artworks.Edit(fn(&state artworkState) String {
+            if state.running >= artworkParallel() || state.queue.Len() == 0 return ""
+            state.running += 1
+            const url = state.queue.At(0)
+            state.queue = state.queue.WithoutAt(0)
+            url
+        })
+        if next == "" return
+        loadArtwork(next)
+    }
+}
+
+fn loadArtwork(url String) void {
+    const address = text.Copy(url)
+    const path = ArtworkFile(url)
+    const known = text.Copy(url)
+    discard sinty.RunWithResult<Option<sinty.ScaledImage>>(
+        fn() Option<sinty.ScaledImage> capture($address, $path) { readArtwork(address, path) },
+        fn(image Option<sinty.ScaledImage>) void capture($known) {
+            artworks.Edit(fn(&state artworkState) void { state.running -= 1 })
+            match image {
+                Some(found): {
+                    match sinty.ScaledImageTexture(found) {
+                        Ok(texture): { finishArtwork(known, .Some(texture)) }
+                        Err(_): { finishArtwork(known, .None) }
+                    }
+                }
+                None: { finishArtwork(known, .None) }
+            }
+            startArtwork()
+        }
+    )
+}
+
+/// Reads a picture from the disk while it is fresh, else from its address. Blocks.
+fn readArtwork(url String, path String) Option<sinty.ScaledImage> {
+    const age = match sinty.ReadFileStamp(path) {
+        Ok(stamp): gio.GetRealTime() / 1000000 - stamp.Seconds
+        Err(_): artworkAge()
+    }
+    if age < artworkAge() {
+        const kept = keptArtwork(path)
+        if kept.IsSome() return kept
+    }
+    const source = concurrent.NewCancellationSource()
+    const answer = podcasts.Fetch(url, source.Token()) else { return keptArtwork(path) }
+    const image = shrunkArtwork(answer.Data) else { return .None }
+    const texture = sinty.ScaledImageTexture(image) else { return .None }
+    discard texture.SaveToPng(path)
+    .Some(image)
+}
+
+fn keptArtwork(path String) Option<sinty.ScaledImage> {
+    const data = gio.FileGetContents(path) else { return .None }
+    shrunkArtwork(data)
+}
+
+/// Decodes a picture, made smaller when a side is longer than the limit.
+fn shrunkArtwork(data bytes.Bytes) Option<sinty.ScaledImage> {
+    const source = sit.NewTextureFromBytes(data) else { return .None }
+    const width = source.GetWidth()
+    const height = source.GetHeight()
+    const longest = if width > height { width } else { height }
+    const across = if longest > artworkSide() { artworkSide() } else { width }
+    const down = if longest > artworkSide() { artworkSide() } else { height }
+    const image = sinty.DecodeScaledImage(data, across, down) else { return .None }
+    .Some(image)
+}
+
+fn finishArtwork(url String, texture Option<sit.Texture>) void {
+    const views = artworks.Edit(fn(&state artworkState) col.Vec<sinty.CustomWidget> capture(url, texture) {
+        state.pending.Remove(url)
+        match texture {
+            Some(found): { state.textures.Set(url, found) }
+            None: { state.failed.Set(url, true) }
+        }
+        var changed = col.NewVec<sinty.CustomWidget>()
+        var keys = texts.NewList()
+        state.views.Each(fn(key String, pane artworkRecord) void capture(&keys, url) { if text.Equal(pane.url, url) { keys.Append(text.Copy(key)) } })
+        var at = 0
+        while at < keys.Len() {
+            discard state.views.Edit(keys.At(at), fn(&pane artworkRecord) void capture(texture, &changed) {
+                pane.texture = texture
+                changed.Push(pane.widget)
+            })
+            at += 1
+        }
+        changed
+    })
+    views.Each(fn(at i32, pane sinty.CustomWidget) void {
+        discard at
+        pane.Redraw()
+    })
+}
+
+/// The picture of a show or an episode, or the icon of the app.
+struct ArtworkView {
+    Widget sinty.CustomWidget
+    key u64
+
+    /// Shows the picture of an address.
+    fn SetUrl(self, url String) void {
+        const loaded = PeekArtwork(url)
+        const key = format.U64(self.key)
+        artworks.Edit(fn(&state artworkState) void capture(key, url, loaded) {
+            discard state.views.Edit(key, fn(&pane artworkRecord) void capture(url, loaded) {
+                pane.url = text.Copy(url)
+                pane.texture = loaded
+            })
+        })
+        if loaded.IsNone() { requestArtwork(url) }
+        self.Widget.Redraw()
+    }
+}
+
+/// Makes a picture as tall as it is wide, or of one size when it is fixed.
+fn NewArtworkView(size i32, radius i32, fixed bool) ArtworkView {
+    const custom = sinty.NewCustomWidget("podcasts-art")
+    custom.Widget.AddCssClass("podcasts-art-" + format.I32(radius))
+    custom.Widget.SetOverflow(.Hidden)
+    custom.AskHeightForWidth()
+    custom.OnMeasure(fn(orientation i32, forSize i32) sinty.Measure capture(size, fixed) {
+        const side = if orientation == 1 && forSize > 0 && !fixed { forSize } else { size }
+        sinty.Measure { Minimum = side Natural = side }
+    })
+    const key = artworks.Edit(fn(&state artworkState) u64 capture(custom) {
+        state.serial += 1
+        state.views.Set(format.U64(state.serial), artworkRecord { url = "" texture = .None widget = custom })
+        state.serial
+    })
+    const drawn = format.U64(key)
+    custom.OnDraw(fn(snapshot sinty.Snapshot, width i32, height i32) void capture($drawn, custom, radius) {
+        const texture = artworks.With(fn(state artworkState) Option<sit.Texture> capture(drawn) {
+            var found Option<sit.Texture> = .None
+            discard state.views.Visit(drawn, fn(pane artworkRecord) void capture(&found) { found = pane.texture })
+            found
+        })
+        drawArtwork(snapshot, custom.Widget, texture, f64.From(radius), f64.From(width), f64.From(height))
+    })
+    const gone = format.U64(key)
+    discard custom.Widget.OnDestroy(fn() void capture($gone) {
+        artworks.Edit(fn(&state artworkState) void capture(gone) { discard state.views.Remove(gone) })
+    })
+    ArtworkView { Widget = custom key = key }
+}
+
+fn artworkGround() sinty.Color { sinty.Rgba(142.0 / 255.0, 107.0 / 255.0, 216.0 / 255.0, 0.16) }
+
+fn drawArtwork(snapshot sinty.Snapshot, widget sit.Widget, texture Option<sit.Texture>, radius f64, width f64, height f64) void {
+    snapshot.PushRoundedClip(0.0, 0.0, width, height, radius)
+    match texture {
+        Some(found): {
+            const across = f64.From(found.GetWidth())
+            const down = f64.From(found.GetHeight())
+            const scale = reals.Smaller(width / across, height / down)
+            const wide = across * scale
+            const tall = down * scale
+            if wide < width || tall < height { snapshot.Fill(artworkGround(), 0.0, 0.0, width, height) }
+            snapshot.Native.AppendScaledTexture(found, .Good, (width - wide) / 2.0, (height - tall) / 2.0, wide, tall)
+        }
+        None: { drawAppIcon(snapshot, widget, width, height) }
+    }
+    snapshot.Pop()
+}
+
+fn drawAppIcon(snapshot sinty.Snapshot, widget sit.Widget, width f64, height f64) void {
+    snapshot.Fill(artworkGround(), 0.0, 0.0, width, height)
+    const size = sinty.TruncateToInt(reals.Smaller(width, height) * 0.62)
+    const theme = sit.IconThemeGetForDisplay(widget.GetDisplay())
+    const icon = theme.LookupIcon("dev.sinty.podcasts", [], size, widget.GetScaleFactor(), widget.GetDirection(), 0)
+    const side = f64.From(size)
+    snapshot.Save()
+    snapshot.Translate((width - side) / 2.0, (height - side) / 2.0)
+    snapshot.Paintable(icon, side, side)
+    snapshot.Restore()
+}

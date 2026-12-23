@@ -1,0 +1,76 @@
+package podcasts
+
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.json as tree
+import std.text
+import texts
+
+/// A podcast found by the search service.
+struct SearchResult implements col.Cloner<SearchResult> {
+    Title String
+    Author String
+    FeedUrl String
+    Artwork String
+    Genre String
+    Episodes i32
+
+    fn Clone(self) SearchResult {
+        SearchResult {
+            Title = text.Copy(self.Title) Author = text.Copy(self.Author) FeedUrl = text.Copy(self.FeedUrl)
+            Artwork = text.Copy(self.Artwork) Genre = text.Copy(self.Genre) Episodes = self.Episodes
+        }
+    }
+}
+
+/// The address that searches for a term, in the store of a country when it is a code of two letters.
+fn SearchAddress(term String, country String) String {
+    const url = "https://itunes.apple.com/search?media=podcast&entity=podcast&limit=40&term=" +
+        gio.UriEscapeString(texts.Trim(term), "", false)
+    if text.ByteLen(country) != 2 return url
+    url + "&country=" + texts.Lower(country)
+}
+
+/// Reads what the search service answered.
+fn ParseSearch(source String) Result<col.Vec<SearchResult>, String> {
+    const root = tree.Parse(source) else problem { return .Err(json.ErrorText(source, problem)) }
+    var list = col.NewVec<SearchResult>()
+    const answer = match root {
+        Object(found): found
+        _: { return .Ok(list) }
+    }
+    var o = answer
+    const listed = json.TakeArray(&o, "results") else { return .Ok(list) }
+    var entries = listed
+    while true {
+        const value = entries.PopFront() else { break }
+        match value {
+            Object(found): {
+                const result = resultFrom($found)
+                if result.FeedUrl != "" { list.Push($result) }
+            }
+            _: {}
+        }
+    }
+    .Ok(list)
+}
+
+/// Takes the first of two members that is there.
+fn takeEither(&object tree.Object, first String, second String) String {
+    const spare = json.TakeText(&object, second, "")
+    json.TakeText(&object, first, spare)
+}
+
+fn resultFrom($object own tree.Object) SearchResult {
+    var o = object
+    const title = takeEither(&o, "collectionName", "trackName")
+    SearchResult {
+        FeedUrl = json.TakeText(&o, "feedUrl", "")
+        Title = if title == "" { tr("Untitled Podcast") } else { text.Copy(title) }
+        Author = json.TakeText(&o, "artistName", "")
+        Artwork = takeEither(&o, "artworkUrl600", "artworkUrl100")
+        Genre = json.TakeText(&o, "primaryGenreName", "")
+        Episodes = narrowed(json.TakeInt(&o, "trackCount", 0))
+    }
+}

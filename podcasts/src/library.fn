@@ -1,0 +1,311 @@
+package podcasts
+
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.bytes
+import std.json as tree
+import std.text
+
+/// The file an installed app keeps under its data folder.
+fn DataFile(name String) String { gio.BuildFilename(gio.XdgUserDataDir(), "singularity/podcasts/" + name) }
+
+/// Writes a file, creating its folder, and gives the reason of a failure.
+fn writeFile(path String, content String) String {
+    discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+    match gio.FileSetContents(path, bytes.FromText(content)) {
+        Ok: ""
+        Err(problem): text.Copy(problem.Message)
+    }
+}
+
+fn readFile(path String) Result<String, String> {
+    const data = gio.FileGetContents(path) else problem { return .Err(text.Copy(problem.Message)) }
+    const source = data.Text() else { return .Err("Invalid UTF-8 encoded text") }
+    .Ok(source)
+}
+
+fn unixNow() i64 { gio.GetRealTime() / 1000000 }
+
+/// The subscribed shows and what was heard of them.
+struct Library {
+    Shows col.Vec<Show>
+    LastRefresh i64
+    Path String
+    Error String
+
+    /// Writes the library; the reason of a failure stays in Error.
+    fn Save(&self) bool {
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        writeWhole(&writer, "version", 1)
+        writeWhole(&writer, "refreshed", self.LastRefresh)
+        writer.SetMemberName("shows")
+        writer.BeginArray()
+        self.Shows.Each(fn(at i32, show Show) void capture(&writer) {
+            discard at
+            show.WriteJson(&writer)
+        })
+        writer.EndArray()
+        writer.EndObject()
+        self.Error = writeFile(self.Path, writer.Text())
+        self.Error == ""
+    }
+
+    fn IndexOf(self, url String) i32 {
+        var found = -1
+        self.Shows.Each(fn(at i32, show Show) void capture(&found, url) {
+            if found < 0 && text.Equal(show.FeedUrl, url) { found = at }
+        })
+        found
+    }
+
+    fn HasShow(self, url String) bool { self.IndexOf(url) >= 0 }
+
+    fn FindShow(self, url String) Option<Show> {
+        const at = self.IndexOf(url)
+        if at < 0 return .None
+        .Some(col.At<Show>(self.Shows, at))
+    }
+
+    fn FindEpisode(self, id EpisodeId) Option<Episode> {
+        const at = self.IndexOf(id.Show)
+        if at < 0 return .None
+        var found Option<Episode> = .None
+        self.Shows.Visit(at, fn(show Show) void capture(&found, id) {
+            const place = show.IndexOf(id.Key)
+            if place >= 0 { found = .Some(col.At<Episode>(show.Episodes, place)) }
+        })
+        found
+    }
+
+    fn HasEpisode(self, id EpisodeId) bool { self.FindEpisode(id).IsSome() }
+
+    /// Changes an episode in place; false when it is gone.
+    fn EditEpisode(&self, id EpisodeId, change fn(&Episode) void) bool {
+        const at = self.IndexOf(id.Show)
+        if at < 0 return false
+        var place = -1
+        self.Shows.Visit(at, fn(show Show) void capture(&place, id) { place = show.IndexOf(id.Key) })
+        if place < 0 return false
+        self.Shows.Edit(at, fn(&show Show) void capture(place, change) { show.Episodes.Edit(place, change) })
+        true
+    }
+
+    /// Changes a show in place; false when it is gone.
+    fn EditShow(&self, url String, change fn(&Show) void) bool {
+        const at = self.IndexOf(url)
+        if at < 0 return false
+        self.Shows.Edit(at, change)
+        true
+    }
+
+    /// Subscribes to a show, or refreshes it when it is known, and saves.
+    fn AddShow(&self, $show Show) void {
+        var added = show
+        const at = self.IndexOf(added.FeedUrl)
+        if at >= 0 { discard self.MergeShow($added) } else {
+            added.Refreshed = unixNow()
+            self.Shows.Push($added)
+            self.SortShows()
+        }
+        discard self.Save()
+    }
+
+    /// Drops a show with its downloads and saves.
+    fn RemoveShow(&self, url String) void {
+        const at = self.IndexOf(url)
+        if at < 0 return
+        const gone = self.Shows.RemoveAt(at)
+        gone.Episodes.Each(fn(place i32, episode Episode) void {
+            discard place
+            if episode.DownloadPath != "" { discard gio.Unlink(episode.DownloadPath) }
+        })
+        discard self.Save()
+    }
+
+    fn SortShows(&self) void {
+        self.Shows.Sort(fn(first Show, second Show) i32 { gio.Utf8Collate(first.Title, second.Title) })
+    }
+
+    /// Brings a known show up to date with its feed and counts the new episodes.
+    fn MergeShow(&self, $fresh Show) i32 {
+        const at = self.IndexOf(fresh.FeedUrl)
+        if at < 0 return 0
+        var target = self.Shows.Take(at)
+        const added = MergeInto(&target, $fresh)
+        self.Shows.Put(at, $target)
+        added
+    }
+
+    /// The newest episodes of all shows.
+    fn Latest(self, limit i32) col.Vec<Episode> { self.pick(limit, fn(episode Episode) bool { episode.Key() != "" }) }
+
+    fn InProgress(self) col.Vec<Episode> { self.pick(-1, fn(episode Episode) bool { episode.InProgress() }) }
+
+    fn Downloaded(self) col.Vec<Episode> { self.pick(-1, fn(episode Episode) bool { episode.DownloadPath != "" }) }
+
+    /// Copies the wanted episodes, newest first; every one when the limit is negative.
+    fn pick(self, limit i32, wanted fn(Episode) bool) col.Vec<Episode> {
+        var places = col.NewVec<spot>()
+        self.Shows.Each(fn(show i32, item Show) void capture(&places, wanted) {
+            item.Episodes.Each(fn(at i32, episode Episode) void capture(&places, wanted, show) {
+                if wanted(episode) { places.Push(spot { show = show episode = at published = episode.Published }) }
+            })
+        })
+        places.Sort(fn(first spot, second spot) i32 {
+            if first.published > second.published return -1
+            if first.published < second.published return 1
+            0
+        })
+        var list = col.NewVec<Episode>()
+        places.Each(fn(at i32, found spot) void capture(&list, self, limit) {
+            if limit >= 0 && at >= limit return
+            self.Shows.Visit(found.show, fn(show Show) void capture(&list, found) {
+                list.Push(col.At<Episode>(show.Episodes, found.episode))
+            })
+        })
+        list
+    }
+
+    fn SetPlayed(&self, id EpisodeId, played bool) bool {
+        self.EditEpisode(id, fn(&episode Episode) void capture(played) {
+            episode.Played = played
+            if played { episode.Position = 0 }
+        })
+    }
+
+    fn SetPosition(&self, id EpisodeId, seconds i32) bool {
+        const position = if seconds > 0 { seconds } else { 0 }
+        self.EditEpisode(id, fn(&episode Episode) void capture(position) { episode.Position = position })
+    }
+
+    /// Marks a whole show as heard and saves.
+    fn MarkAllPlayed(&self, url String) void {
+        discard self.EditShow(url, fn(&show Show) void {
+            var at = 0
+            while at < show.Episodes.Len() {
+                show.Episodes.Edit(at, fn(&episode Episode) void {
+                    episode.Played = true
+                    episode.Position = 0
+                })
+                at += 1
+            }
+        })
+        discard self.Save()
+    }
+
+    /// Deletes the downloaded file of an episode; false when it had none.
+    fn DeleteDownload(&self, id EpisodeId) bool {
+        const episode = self.FindEpisode(id) else { return false }
+        if episode.DownloadPath == "" return false
+        discard gio.Unlink(episode.DownloadPath)
+        self.EditEpisode(id, fn(&kept Episode) void { kept.DownloadPath = "" })
+    }
+
+    fn Outlines(self) col.Vec<Outline> {
+        var list = col.NewVec<Outline>()
+        self.Shows.Each(fn(at i32, show Show) void capture(&list) {
+            discard at
+            list.Push(Outline { Title = text.Copy(show.Title) FeedUrl = text.Copy(show.FeedUrl) Link = text.Copy(show.Link) })
+        })
+        list
+    }
+}
+
+struct spot {
+    show i32
+    episode i32
+    published i64
+}
+
+/// Keeps what was heard of an episode while the rest follows the feed.
+fn refreshEpisode(&kept Episode, fresh Episode) void {
+    kept.Title = text.Copy(fresh.Title)
+    kept.Description = text.Copy(fresh.Description)
+    kept.Link = text.Copy(fresh.Link)
+    kept.AudioUrl = text.Copy(fresh.AudioUrl)
+    kept.Mime = text.Copy(fresh.Mime)
+    kept.Size = fresh.Size
+    if fresh.Duration > 0 { kept.Duration = fresh.Duration }
+    kept.Published = fresh.Published
+    kept.ImageUrl = text.Copy(fresh.ImageUrl)
+    if kept.ChaptersUrl != fresh.ChaptersUrl {
+        kept.ChaptersUrl = text.Copy(fresh.ChaptersUrl)
+        kept.ChaptersFetched = false
+        kept.Chapters = col.NewVec<Chapter>()
+    }
+    if fresh.Chapters.Len() > 0 { kept.Chapters = col.CloneVec<Chapter>(fresh.Chapters) }
+}
+
+/// Brings a show up to date with its feed and counts the new episodes.
+fn MergeInto(&target Show, $fresh Show) i32 {
+    var known = col.NewMap<i32>()
+    target.Episodes.Each(fn(at i32, episode Episode) void capture(&known) { known.Set(episode.Key(), at) })
+    var seen = col.NewMap<bool>()
+    var result = col.NewVec<Episode>()
+    var added = 0
+    const kept = col.CloneVec<Episode>(target.Episodes)
+    const showUrl = text.Copy(target.FeedUrl)
+    fresh.Episodes.Each(fn(at i32, episode Episode) void capture(&known, &seen, &result, &added, kept, showUrl) {
+        discard at
+        const key = episode.Key()
+        if seen.Has(key) return
+        seen.Set(key, true)
+        var old = -1
+        discard known.Visit(key, fn(place i32) void capture(&old) { old = place })
+        if old >= 0 {
+            var earlier = col.At<Episode>(kept, old)
+            refreshEpisode(&earlier, episode)
+            result.Push($earlier)
+            return
+        }
+        added += 1
+        var item = episode.Clone()
+        item.ShowUrl = text.Copy(showUrl)
+        result.Push($item)
+    })
+    target.Episodes.Each(fn(at i32, episode Episode) void capture(&seen, &result) {
+        discard at
+        if seen.Has(episode.Key()) return
+        if episode.DownloadPath != "" || episode.InProgress() { result.Push(episode.Clone()) }
+    })
+    if fresh.Title != "" { target.Title = text.Copy(fresh.Title) }
+    target.Author = text.Copy(fresh.Author)
+    target.Description = text.Copy(fresh.Description)
+    target.Link = text.Copy(fresh.Link)
+    if fresh.ImageUrl != "" { target.ImageUrl = text.Copy(fresh.ImageUrl) }
+    target.Episodes = result
+    target.Error = ""
+    target.Refreshed = unixNow()
+    target.Sort()
+    added
+}
+
+/// Loads the library saved in a file; a missing or broken file gives an empty one.
+fn OpenLibrary(path String) Library {
+    var library = Library { Shows = col.NewVec<Show>() LastRefresh = 0 Path = text.Copy(path) Error = "" }
+    if path == "" return library
+    const source = readFile(path) else { return library }
+    const parsed = tree.Parse(source) else { return library }
+    match parsed {
+        Object(found): {
+            var root = found
+            library.LastRefresh = json.TakeInt(&root, "refreshed", 0)
+            const listed = json.TakeArray(&root, "shows") else { return library }
+            var shows = listed
+            while true {
+                const value = shows.PopFront() else { break }
+                match value {
+                    Object(item): {
+                        const show = ShowFrom($item)
+                        if show.FeedUrl != "" { library.Shows.Push($show) }
+                    }
+                    _: {}
+                }
+            }
+        }
+        _: {}
+    }
+    library
+}

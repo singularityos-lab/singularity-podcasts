@@ -1,0 +1,765 @@
+package podcasts
+
+import sinty.collections as col
+import sinty.json as json
+import sinty.xmldoc as xml
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+extern c fn nativeMalloc(size usize) *void as malloc
+extern c fn nativeFree(block *void) void as free
+
+/// Why a feed or a subscription list was refused.
+enum FeedError {
+    Invalid(String)
+    NotAFeed(String)
+}
+
+/// The words shown for a feed that was refused.
+fn FeedErrorText(problem FeedError) String {
+    match problem {
+        Invalid(reason): text.Copy(reason)
+        NotAFeed(reason): text.Copy(reason)
+    }
+}
+
+/// Reports whether the address holds something else than a feed.
+fn IsNotAFeed(problem FeedError) bool {
+    match problem {
+        Invalid(_): false
+        NotAFeed(_): true
+    }
+}
+
+/// Names an episode wherever a list of episodes changes.
+struct EpisodeId implements col.Cloner<EpisodeId> {
+    Show String
+    Key String
+
+    fn Clone(self) EpisodeId { EpisodeId { Show = text.Copy(self.Show) Key = text.Copy(self.Key) } }
+
+    fn Same(self, other EpisodeId) bool { self.Key == other.Key && self.Show == other.Show }
+
+    /// One text that no other episode has.
+    fn Text(self) String { self.Show + "\n" + self.Key }
+}
+
+struct Episode implements col.Cloner<Episode> {
+    Guid String
+    Title String
+    Description String
+    Link String
+    AudioUrl String
+    Mime String
+    Size i64
+    Duration i32
+    /// The publication time in seconds since 1970.
+    Published i64
+    ImageUrl String
+    ShowUrl String
+    /// Where playback stopped, in seconds.
+    Position i32
+    Played bool
+    DownloadPath String
+    ChaptersUrl String
+    Chapters col.Vec<Chapter>
+    ChaptersFetched bool
+
+    fn Clone(self) Episode {
+        Episode {
+            Guid = text.Copy(self.Guid)
+            Title = text.Copy(self.Title)
+            Description = text.Copy(self.Description)
+            Link = text.Copy(self.Link)
+            AudioUrl = text.Copy(self.AudioUrl)
+            Mime = text.Copy(self.Mime)
+            Size = self.Size
+            Duration = self.Duration
+            Published = self.Published
+            ImageUrl = text.Copy(self.ImageUrl)
+            ShowUrl = text.Copy(self.ShowUrl)
+            Position = self.Position
+            Played = self.Played
+            DownloadPath = text.Copy(self.DownloadPath)
+            ChaptersUrl = text.Copy(self.ChaptersUrl)
+            Chapters = col.CloneVec<Chapter>(self.Chapters)
+            ChaptersFetched = self.ChaptersFetched
+        }
+    }
+
+    fn Key(self) String {
+        if self.Guid != "" return text.Copy(self.Guid)
+        if self.AudioUrl != "" return text.Copy(self.AudioUrl)
+        self.Title + "|" + format.I64(self.Published)
+    }
+
+    fn Id(self) EpisodeId { EpisodeId { Show = text.Copy(self.ShowUrl) Key = self.Key() } }
+
+    fn IsDownloaded(self) bool { self.DownloadPath != "" && gio.FileTest(self.DownloadPath, gio.FileTestExists()) }
+
+    fn InProgress(self) bool { !self.Played && self.Position > 0 }
+
+    /// The seconds still to hear, or 0 when the length is unknown.
+    fn Remaining(self) i32 {
+        if self.Duration <= self.Position return 0
+        self.Duration - self.Position
+    }
+
+    fn WriteJson(self, &writer json.Writer) void {
+        writer.BeginObject()
+        writeText(&writer, "guid", self.Guid)
+        writeText(&writer, "title", self.Title)
+        writeText(&writer, "description", self.Description)
+        writeText(&writer, "link", self.Link)
+        writeText(&writer, "audio", self.AudioUrl)
+        writeText(&writer, "mime", self.Mime)
+        writeWhole(&writer, "size", self.Size)
+        writeWhole(&writer, "duration", i64.From(self.Duration))
+        writeWhole(&writer, "published", self.Published)
+        writeText(&writer, "image", self.ImageUrl)
+        writeWhole(&writer, "position", i64.From(self.Position))
+        writer.SetMemberName("played")
+        writer.AddBooleanValue(self.Played)
+        writeText(&writer, "download", self.DownloadPath)
+        if self.ChaptersUrl != "" { writeText(&writer, "chapters_url", self.ChaptersUrl) }
+        if self.Chapters.Len() > 0 {
+            writer.SetMemberName("chapters")
+            writer.BeginArray()
+            self.Chapters.Each(fn(at i32, chapter Chapter) void capture(&writer) {
+                discard at
+                chapter.WriteJson(&writer)
+            })
+            writer.EndArray()
+        }
+        if self.ChaptersFetched {
+            writer.SetMemberName("chapters_fetched")
+            writer.AddBooleanValue(true)
+        }
+        writer.EndObject()
+    }
+
+    fn ToJson(self) String {
+        var writer = json.NewWriter(false)
+        self.WriteJson(&writer)
+        writer.Text()
+    }
+}
+
+fn NewEpisode() Episode {
+    Episode {
+        Guid = "" Title = "" Description = "" Link = "" AudioUrl = "" Mime = "" Size = 0 Duration = 0 Published = 0
+        ImageUrl = "" ShowUrl = "" Position = 0 Played = false DownloadPath = "" ChaptersUrl = ""
+        Chapters = col.NewVec<Chapter>() ChaptersFetched = false
+    }
+}
+
+fn EpisodeFrom($object own tree.Object) Episode {
+    var o = object
+    var e = NewEpisode()
+    e.Guid = json.TakeText(&o, "guid", "")
+    e.Title = json.TakeText(&o, "title", "")
+    e.Description = json.TakeText(&o, "description", "")
+    e.Link = json.TakeText(&o, "link", "")
+    e.AudioUrl = json.TakeText(&o, "audio", "")
+    e.Mime = json.TakeText(&o, "mime", "")
+    e.Size = json.TakeInt(&o, "size", 0)
+    e.Duration = narrowed(json.TakeInt(&o, "duration", 0))
+    e.Published = json.TakeInt(&o, "published", 0)
+    e.ImageUrl = json.TakeText(&o, "image", "")
+    e.Position = narrowed(json.TakeInt(&o, "position", 0))
+    e.Played = json.TakeBool(&o, "played", false)
+    e.DownloadPath = json.TakeText(&o, "download", "")
+    e.ChaptersUrl = json.TakeText(&o, "chapters_url", "")
+    e.ChaptersFetched = json.TakeBool(&o, "chapters_fetched", false)
+    const listed = json.TakeArray(&o, "chapters") else { return e }
+    var chapters = listed
+    while true {
+        const value = chapters.PopFront() else { break }
+        match value {
+            Object(found): { e.Chapters.Push(ChapterFrom($found)) }
+            _: {}
+        }
+    }
+    NormalizeChapters(&e.Chapters)
+    e
+}
+
+/// Reads an episode written by ToJson.
+fn EpisodeFromText(source String) Option<Episode> {
+    const parsed = tree.Parse(source) else { return .None }
+    match parsed {
+        Object(found): .Some(EpisodeFrom($found))
+        _: .None
+    }
+}
+
+struct Show implements col.Cloner<Show> {
+    FeedUrl String
+    Title String
+    Author String
+    Description String
+    Link String
+    ImageUrl String
+    Refreshed i64
+    Error String
+    /// The speed of this show, or 0 to follow the app.
+    Speed f64
+    /// 0 off, 1 on, -1 to follow the app; the voice boost too.
+    TrimSilence i32
+    VoiceBoost i32
+    Episodes col.Vec<Episode>
+
+    fn Clone(self) Show {
+        var copy = self.Outside()
+        copy.Episodes = col.CloneVec<Episode>(self.Episodes)
+        copy
+    }
+
+    /// A copy without the episodes.
+    fn Outside(self) Show {
+        Show {
+            FeedUrl = text.Copy(self.FeedUrl)
+            Title = text.Copy(self.Title)
+            Author = text.Copy(self.Author)
+            Description = text.Copy(self.Description)
+            Link = text.Copy(self.Link)
+            ImageUrl = text.Copy(self.ImageUrl)
+            Refreshed = self.Refreshed
+            Error = text.Copy(self.Error)
+            Speed = self.Speed
+            TrimSilence = self.TrimSilence
+            VoiceBoost = self.VoiceBoost
+            Episodes = col.NewVec<Episode>()
+        }
+    }
+
+    fn Unplayed(self) i32 {
+        var count = 0
+        self.Episodes.Each(fn(at i32, episode Episode) void capture(&count) {
+            discard at
+            if !episode.Played { count += 1 }
+        })
+        count
+    }
+
+    fn IndexOf(self, key String) i32 {
+        var found = -1
+        self.Episodes.Each(fn(at i32, episode Episode) void capture(&found, key) {
+            if found < 0 && text.Equal(episode.Key(), key) { found = at }
+        })
+        found
+    }
+
+    /// Puts the newest episodes first.
+    fn Sort(&self) void { self.Episodes.Sort(fn(first Episode, second Episode) i32 { newestFirst(first, second) }) }
+
+    fn WriteJson(self, &writer json.Writer) void {
+        writer.BeginObject()
+        writeText(&writer, "url", self.FeedUrl)
+        writeText(&writer, "title", self.Title)
+        writeText(&writer, "author", self.Author)
+        writeText(&writer, "description", self.Description)
+        writeText(&writer, "link", self.Link)
+        writeText(&writer, "image", self.ImageUrl)
+        writeWhole(&writer, "refreshed", self.Refreshed)
+        if self.Speed > 0.0 {
+            writer.SetMemberName("speed")
+            writer.AddDoubleValue(self.Speed)
+        }
+        if self.TrimSilence >= 0 { writeWhole(&writer, "trim_silence", i64.From(self.TrimSilence)) }
+        if self.VoiceBoost >= 0 { writeWhole(&writer, "voice_boost", i64.From(self.VoiceBoost)) }
+        writer.SetMemberName("episodes")
+        writer.BeginArray()
+        self.Episodes.Each(fn(at i32, episode Episode) void capture(&writer) {
+            discard at
+            episode.WriteJson(&writer)
+        })
+        writer.EndArray()
+        writer.EndObject()
+    }
+
+    fn ToJson(self) String {
+        var writer = json.NewWriter(false)
+        self.WriteJson(&writer)
+        writer.Text()
+    }
+}
+
+fn newestFirst(first Episode, second Episode) i32 {
+    if first.Published > second.Published return -1
+    if first.Published < second.Published return 1
+    0
+}
+
+fn NewShow() Show {
+    Show {
+        FeedUrl = "" Title = "" Author = "" Description = "" Link = "" ImageUrl = "" Refreshed = 0 Error = "" Speed = 0.0
+        TrimSilence = -1 VoiceBoost = -1 Episodes = col.NewVec<Episode>()
+    }
+}
+
+fn ShowFrom($object own tree.Object) Show {
+    var o = object
+    var s = NewShow()
+    s.FeedUrl = json.TakeText(&o, "url", "")
+    s.Title = json.TakeText(&o, "title", "")
+    s.Author = json.TakeText(&o, "author", "")
+    s.Description = json.TakeText(&o, "description", "")
+    s.Link = json.TakeText(&o, "link", "")
+    s.ImageUrl = json.TakeText(&o, "image", "")
+    s.Refreshed = json.TakeInt(&o, "refreshed", 0)
+    s.Speed = match o.Take("speed") {
+        Some(value): json.DoubleOf(value)
+        None: 0.0
+    }
+    if s.Speed < 0.5 || s.Speed > 3.0 { s.Speed = 0.0 }
+    s.TrimSilence = choice(json.TakeInt(&o, "trim_silence", -1))
+    s.VoiceBoost = choice(json.TakeInt(&o, "voice_boost", -1))
+    const listed = json.TakeArray(&o, "episodes") else { return s }
+    var episodes = listed
+    while true {
+        const value = episodes.PopFront() else { break }
+        match value {
+            Object(found): {
+                var episode = EpisodeFrom($found)
+                episode.ShowUrl = text.Copy(s.FeedUrl)
+                s.Episodes.Push($episode)
+            }
+            _: {}
+        }
+    }
+    s
+}
+
+/// Reads a show written by ToJson.
+fn ShowFromText(source String) Option<Show> {
+    const parsed = tree.Parse(source) else { return .None }
+    match parsed {
+        Object(found): .Some(ShowFrom($found))
+        _: .None
+    }
+}
+
+fn choice(value i64) i32 {
+    if value < -1 return -1
+    if value > 1 return 1
+    narrowed(value)
+}
+
+fn narrowed(value i64) i32 {
+    const whole = i32.From(value) else { return 0 }
+    whole
+}
+
+fn writeText(&writer json.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn writeWhole(&writer json.Writer, name String, value i64) void {
+    writer.SetMemberName(name)
+    writer.AddIntValue(value)
+}
+
+fn itunesSpace() String { "http://www.itunes.com/dtds/podcast-1.0.dtd" }
+
+fn contentSpace() String { "http://purl.org/rss/1.0/modules/content/" }
+
+fn atomSpace() String { "http://www.w3.org/2005/Atom" }
+
+fn mediaSpace() String { "http://search.yahoo.com/mrss/" }
+
+/// How many bytes of a description are kept.
+fn MaxDescription() u64 { 6000 }
+
+fn spaceOf(node xml.Node) String {
+    const found = node.NsHref() else { return "" }
+    found
+}
+
+/// Reports whether a node is an element of a namespace; an empty one stands for the feed's own names.
+fn isNamed(node xml.Node, name String, space String) bool {
+    if node.IsNull() || !node.IsElementNamed(name) return false
+    const href = spaceOf(node)
+    if space != "" return href == space
+    href == "" || href == atomSpace() || text.StartsWith(href, "http://purl.org/rss") ||
+        text.StartsWith(href, "http://backend.userland.com")
+}
+
+fn childOf(parent xml.Node, name String, space String) xml.Node {
+    var node = parent.Children()
+    while !node.IsNull() {
+        if isNamed(node, name, space) return node
+        node = node.Next()
+    }
+    xml.NoNode()
+}
+
+fn childText(parent xml.Node, name String, space String) String {
+    const node = childOf(parent, name, space)
+    if node.IsNull() return ""
+    texts.Trim(node.Content())
+}
+
+fn attr(node xml.Node, name String) String {
+    if node.IsNull() return ""
+    const found = node.Prop(name) else { return "" }
+    texts.Trim(found)
+}
+
+fn documentOptions() i32 { xml.NoNet() | xml.Recover() | xml.NoError() | xml.NoWarning() }
+
+/// Reads a document from bytes in the encoding it declares.
+fn readDocument(data bytes.Bytes, options i32) xml.Document {
+    const size = data.Len() else { return xml.NoDocument() }
+    if size == 0 return xml.NoDocument()
+    var document = xml.NoDocument()
+    // SAFETY: the block holds size bytes, is filled before it is read and is freed once.
+    unsafe {
+        const block = nativeMalloc(usize.From(size))
+        if isNull(block) return xml.NoDocument()
+        const copied = data.CopyToRaw(pointerCast<*u8>(block), size)
+        match copied {
+            Ok: { document = xml.ParseRaw(pointerCast<*const u8>(block), size, options) }
+            Err(_): {}
+        }
+        nativeFree(block)
+    }
+    document
+}
+
+fn isBlank(data bytes.Bytes) bool {
+    const size = data.Len() else { return true }
+    var at u64 = 0
+    while at < size {
+        const byte = data.At(at) else { return true }
+        if byte != 32 && (byte < 9 || byte > 13) return false
+        at += 1
+    }
+    true
+}
+
+/// Reads a podcast from the text of its feed.
+fn ParseFeed(source String, feedUrl String) Result<Show, FeedError> { ParseFeedBytes(bytes.FromText(source), feedUrl) }
+
+/// Reads a podcast from its feed, in the encoding the feed declares.
+fn ParseFeedBytes(data bytes.Bytes, feedUrl String) Result<Show, FeedError> {
+    if isBlank(data) return .Err(.Invalid(tr("The feed is empty.")))
+    const document = readDocument(data, documentOptions() | xml.NoCData())
+    if document.IsNull() return .Err(.Invalid(tr("Couldn't read the feed.")))
+    const parsed = showIn(document.Root()) else {
+        return .Err(.NotAFeed(tr("This address is not a podcast feed.")))
+    }
+    var show = parsed
+    show.FeedUrl = text.Copy(feedUrl)
+    var at = 0
+    while at < show.Episodes.Len() {
+        show.Episodes.Edit(at, fn(&episode Episode) void capture(feedUrl) { episode.ShowUrl = text.Copy(feedUrl) })
+        at += 1
+    }
+    show.Sort()
+    .Ok(show)
+}
+
+fn showIn(root xml.Node) Option<Show> {
+    if root.IsNull() return .None
+    if root.Named("rss") || root.Named("RDF") {
+        const channel = childOf(root, "channel", "")
+        if channel.IsNull() return .None
+        return .Some(rssShow(channel, root))
+    }
+    if root.Named("feed") return .Some(atomShow(root))
+    .None
+}
+
+fn rssShow(channel xml.Node, root xml.Node) Show {
+    var s = NewShow()
+    s.Title = PlainText(childText(channel, "title", ""))
+    s.Link = childText(channel, "link", "")
+    s.Author = PlainText(childText(channel, "author", itunesSpace()))
+    if s.Author == "" { s.Author = PlainText(childText(channel, "managingEditor", "")) }
+    var description = childText(channel, "summary", itunesSpace())
+    if description == "" { description = childText(channel, "description", "") }
+    s.Description = clip(PlainText(description))
+    s.ImageUrl = attr(childOf(channel, "image", itunesSpace()), "href")
+    if s.ImageUrl == "" {
+        const image = childOf(channel, "image", "")
+        if !image.IsNull() { s.ImageUrl = childText(image, "url", "") }
+    }
+    const holder = if childOf(channel, "item", "").IsNull() { root } else { channel }
+    var node = holder.Children()
+    while !node.IsNull() {
+        if isNamed(node, "item", "") {
+            var episode = rssEpisode(node)
+            if episode.AudioUrl != "" { s.Episodes.Push($episode) }
+        }
+        node = node.Next()
+    }
+    if s.Title == "" { s.Title = tr("Untitled Podcast") }
+    s
+}
+
+fn rssEpisode(item xml.Node) Episode {
+    var e = NewEpisode()
+    e.Title = PlainText(childText(item, "title", ""))
+    e.Guid = childText(item, "guid", "")
+    e.Link = childText(item, "link", "")
+    var body = childText(item, "encoded", contentSpace())
+    if body == "" { body = childText(item, "description", "") }
+    if body == "" { body = childText(item, "summary", itunesSpace()) }
+    e.Description = clip(PlainText(body))
+    const enclosure = childOf(item, "enclosure", "")
+    if !enclosure.IsNull() {
+        e.AudioUrl = attr(enclosure, "url")
+        e.Mime = attr(enclosure, "type")
+        e.Size = leadingWhole(attr(enclosure, "length"))
+    }
+    if e.AudioUrl == "" {
+        const media = childOf(item, "content", mediaSpace())
+        if !media.IsNull() {
+            e.AudioUrl = attr(media, "url")
+            e.Mime = attr(media, "type")
+        }
+    }
+    e.Duration = ParseDuration(childText(item, "duration", itunesSpace()))
+    const date = childText(item, "pubDate", "")
+    e.Published = if date != "" { ParseRfc822(date) } else {
+        ParseIso8601(childText(item, "date", "http://purl.org/dc/elements/1.1/"))
+    }
+    e.ImageUrl = attr(childOf(item, "image", itunesSpace()), "href")
+    const listed = childOf(item, "chapters", PodcastSpace())
+    if !listed.IsNull() {
+        const url = attr(listed, "url")
+        const kind = texts.Lower(attr(listed, "type"))
+        const readable = kind == "" || text.Contains(kind, "json")
+        if readable && (text.StartsWith(url, "https://") || text.StartsWith(url, "http://")) { e.ChaptersUrl = url }
+    }
+    const simple = childOf(item, "chapters", SimpleChaptersSpace())
+    if !simple.IsNull() { e.Chapters = ParseSimpleChapters(simple) }
+    if e.Title == "" { e.Title = tr("Untitled Episode") }
+    e
+}
+
+fn atomShow(feed xml.Node) Show {
+    var s = NewShow()
+    s.Title = PlainText(childText(feed, "title", ""))
+    s.Description = clip(PlainText(childText(feed, "subtitle", "")))
+    const author = childOf(feed, "author", "")
+    if !author.IsNull() { s.Author = PlainText(childText(author, "name", "")) }
+    s.ImageUrl = attr(childOf(feed, "image", itunesSpace()), "href")
+    if s.ImageUrl == "" { s.ImageUrl = childText(feed, "logo", "") }
+    if s.ImageUrl == "" { s.ImageUrl = childText(feed, "icon", "") }
+    var node = feed.Children()
+    while !node.IsNull() {
+        if isNamed(node, "link", "") && isPageLink(attr(node, "rel")) { s.Link = attr(node, "href") }
+        if isNamed(node, "entry", "") {
+            var episode = atomEpisode(node)
+            if episode.AudioUrl != "" { s.Episodes.Push($episode) }
+        }
+        node = node.Next()
+    }
+    if s.Title == "" { s.Title = tr("Untitled Podcast") }
+    s
+}
+
+fn isPageLink(relation String) bool { relation == "" || relation == "alternate" }
+
+fn atomEpisode(entry xml.Node) Episode {
+    var e = NewEpisode()
+    e.Title = PlainText(childText(entry, "title", ""))
+    e.Guid = childText(entry, "id", "")
+    var body = childText(entry, "content", "")
+    if body == "" { body = childText(entry, "summary", "") }
+    e.Description = clip(PlainText(body))
+    var node = entry.Children()
+    while !node.IsNull() {
+        if isNamed(node, "link", "") {
+            const relation = attr(node, "rel")
+            if relation == "enclosure" && e.AudioUrl == "" {
+                e.AudioUrl = attr(node, "href")
+                e.Mime = attr(node, "type")
+                e.Size = leadingWhole(attr(node, "length"))
+            }
+            if isPageLink(relation) { e.Link = attr(node, "href") }
+        }
+        node = node.Next()
+    }
+    var date = childText(entry, "published", "")
+    if date == "" { date = childText(entry, "updated", "") }
+    e.Published = ParseIso8601(date)
+    e.Duration = ParseDuration(childText(entry, "duration", itunesSpace()))
+    if e.Title == "" { e.Title = tr("Untitled Episode") }
+    e
+}
+
+/// Shortens a long description at a whole character.
+fn clip(value String) String {
+    if text.ByteLen(value) <= MaxDescription() return text.Copy(value)
+    var at u64 = 0
+    var last u64 = 0
+    while at < MaxDescription() {
+        const width = texts.RuneAt(value, at).Width
+        if at + width > MaxDescription() break
+        last = at
+        at += width
+    }
+    texts.Trim(texts.Slice(value, 0, last)) + "…"
+}
+
+/// Finds the address of the feed a web page points to.
+fn FindAlternate(page String) Option<String> {
+    const links = gio.NewRegex("<link[^>]+>", gio.RegexCompileFlagsCaseless(), 0) else { return .None }
+    const addresses = gio.NewRegex("href\\s*=\\s*[\"']([^\"']+)[\"']", gio.RegexCompileFlagsCaseless(), 0) else { return .None }
+    var found = links.Match(page)
+    while found.Matches() {
+        const tag = found.Fetch(0) else { "" }
+        const low = texts.Lower(tag)
+        const feed = text.Contains(low, "application/rss+xml") || text.Contains(low, "application/atom+xml")
+        if feed && text.Contains(low, "alternate") {
+            const address = addresses.Match(tag)
+            if address.Matches() {
+                const value = address.Fetch(1) else { "" }
+                return .Some(DecodeEntities(value))
+            }
+        }
+        discard found.Next()
+    }
+    .None
+}
+
+fn isDigit(code u64) bool { code >= 48 && code <= 57 }
+
+/// Reads the number a text starts with, as strtoll does.
+fn leadingWhole(value String) i64 {
+    const size = text.ByteLen(value)
+    var at u64 = 0
+    while at < size && texts.Blank(texts.ByteAt(value, at)) { at += 1 }
+    var negative = false
+    if at < size && (texts.ByteAt(value, at) == 45 || texts.ByteAt(value, at) == 43) {
+        negative = texts.ByteAt(value, at) == 45
+        at += 1
+    }
+    var total i64 = 0
+    while at < size && isDigit(texts.ByteAt(value, at)) {
+        if total > 922337203685477579 break
+        const digit = i64.From(texts.ByteAt(value, at) - 48) else { 0 }
+        total = total * 10 + digit
+        at += 1
+    }
+    if negative { -total } else { total }
+}
+
+fn leadingCount(value String) i32 { narrowed(leadingWhole(value)) }
+
+/// Reads a length such as 1:02:03 or 3600 in seconds, or 0.
+fn ParseDuration(raw String) i32 {
+    const value = texts.Trim(raw)
+    if value == "" return 0
+    const parts = texts.Split(value, 58)
+    if parts.Len() > 3 return 0
+    var total i64 = 0
+    var at = 0
+    while at < parts.Len() {
+        const cut = texts.Cut(texts.Trim(parts.At(at)), ".")
+        const part = text.Copy(cut.Before)
+        var index u64 = 0
+        while index < text.ByteLen(part) {
+            if !isDigit(texts.ByteAt(part, index)) return 0
+            index += 1
+        }
+        total = total * 60 + i64.From(leadingCount(part))
+        at += 1
+    }
+    narrowed(total)
+}
+
+fn monthOf(name String) i32 {
+    if text.ByteLen(name) < 3 return 0
+    const wanted = texts.Slice(texts.Lower(name), 0, 3)
+    const names = texts.Split("jan feb mar apr may jun jul aug sep oct nov dec", 32)
+    var at = 0
+    while at < 12 {
+        if names.At(at) == wanted return at + 1
+        at += 1
+    }
+    0
+}
+
+/// The seconds a time zone of a mail date is ahead of UTC.
+fn zoneOffset(zone String) i64 {
+    const name = gio.AsciiStrup(zone)
+    const names = texts.Split("EST EDT CST CDT MST MDT PST PDT", 32)
+    const hours = texts.Split("5 4 6 5 7 6 8 7", 32)
+    var at = 0
+    while at < names.Len() {
+        if names.At(at) == name return -leadingWhole(hours.At(at)) * 3600
+        at += 1
+    }
+    if text.ByteLen(zone) < 5 return 0
+    const sign = texts.ByteAt(zone, 0)
+    if sign != 43 && sign != 45 return 0
+    const digits = texts.Replace(texts.Slice(zone, 1, text.ByteLen(zone)), ":", "")
+    if text.ByteLen(digits) != 4 return 0
+    const offset = leadingWhole(texts.Slice(digits, 0, 2)) * 3600 + leadingWhole(texts.Slice(digits, 2, 4)) * 60
+    const result = if sign == 45 { -offset } else { offset }
+    result
+}
+
+fn within(value i32, low i32, high i32) i32 {
+    if value < low return low
+    if value > high return high
+    value
+}
+
+/// Reads a mail date in seconds since 1970, or 0.
+fn ParseRfc822(raw String) i64 {
+    var value = texts.Trim(raw)
+    const halves = texts.Cut(value, ",")
+    if halves.Found { value = text.Copy(halves.After) }
+    var words = texts.NewList()
+    const pieces = texts.Split(texts.Replace(value, "\t", " "), 32)
+    var at = 0
+    while at < pieces.Len() {
+        if pieces.At(at) != "" { words.Append(pieces.At(at)) }
+        at += 1
+    }
+    if words.Len() < 3 return ParseIso8601(raw)
+    var day = leadingCount(words.At(0))
+    var month = monthOf(words.At(1))
+    if month == 0 && monthOf(words.At(0)) != 0 {
+        month = monthOf(words.At(0))
+        day = leadingCount(words.At(1))
+    }
+    const written = leadingCount(words.At(2))
+    const century = if written < 70 { 2000 } else { 1900 }
+    const year = if written < 100 { written + century } else { written }
+    if day < 1 || day > 31 || month == 0 || year < 1900 return ParseIso8601(raw)
+    var hour = 0
+    var minute = 0
+    var second = 0
+    if words.Len() > 3 {
+        const clock = texts.Split(words.At(3), 58)
+        if clock.Len() >= 2 {
+            hour = leadingCount(clock.At(0))
+            minute = leadingCount(clock.At(1))
+            if clock.Len() > 2 { second = leadingCount(clock.At(2)) }
+        }
+    }
+    const zone = if words.Len() > 4 { words.At(4) } else { "" }
+    const seconds = f64.From(within(second, 0, 59))
+    const moment = gio.NewDateTimeUtc(year, month, day, within(hour, 0, 23), within(minute, 0, 59), seconds) else { return 0 }
+    moment.ToUnix() - zoneOffset(zone)
+}
+
+/// Reads an ISO 8601 date in seconds since 1970, or 0.
+fn ParseIso8601(raw String) i64 {
+    var value = texts.Trim(raw)
+    if value == "" return 0
+    if text.ByteLen(value) == 10 { value += "T00:00:00Z" }
+    const moment = gio.NewDateTimeFromIso8601(value, .Some(gio.NewTimeZoneUtc())) else { return 0 }
+    moment.ToUnix()
+}

@@ -1,0 +1,368 @@
+package main
+
+import podcasts
+import sinty
+import sinty.cells as cells
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct podcastsApp implements sinty.AppState<podcastsApp> {
+    host sinty.AppHost
+    showNew bool
+    resume Option<sinty.Variant>
+
+    fn Startup(&self, host sinty.AppHost) void {
+        discard self.host
+        LoadStyle()
+        StartSession(host)
+        StartMpris(fn() void capture(host) { showWindow(host) }, fn() void { quitAll() })
+        InstallIntents(host)
+        host.Application.SetMenubar(podcastsMenu())
+        addActions(host)
+        host.Application.SetAbout(sinty.AboutInfo {
+            Name = tr("Podcasts")
+            Icon = "dev.sinty.podcasts"
+            Version = "0.1.0"
+            Description = tr("Follow shows and resume where you stopped.")
+            Website = "https://github.com/singularityos-lab/singularity-desktop"
+            License = tr("GNU General Public License, version 3 only")
+            Credits = tr("Directory search by the Apple Podcasts directory")
+        })
+        addAccels(host.Application)
+        discard sit.AddTimeoutSeconds(sit.PriorityDefault(), 3600, fn() bool {
+            if OpenedWindow().IsSome() { RefreshAll(true) }
+            true
+        })
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        if arguments.Contains("--new-episodes") { self.showNew = true }
+        sinty.CommandLineRequest(arguments.Without("--new-episodes"), directory)
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<podcastsApp> {
+        discard self.host
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<podcastsApp>("podcasts-1")
+        var plan = sinty.NewStartupPlan<podcastsApp>(.Structured)
+        plan.Version = "podcasts-1"
+        var shell = sinty.MainTask<podcastsApp>("window", .Shell,
+            fn(&app podcastsApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                app.present()
+                match OpenedWindow() {
+                    Some(window): { context.SetWindow(.Some(window.Window)) }
+                    None: {}
+                }
+                .Ok
+            })
+        shell.Reaches(.ShellReady)
+        if !sinty.IsOpenRequest(request) {
+            shell.Reaches(.ContentReady)
+            shell.Reaches(.Interactive)
+            plan.Add($shell)
+            return plan
+        }
+        plan.Add($shell)
+        const files = request.Files()
+        var opening = sinty.MainTask<podcastsApp>("open-file", .Content,
+            fn(&app podcastsApp, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                discard context.Cancelled()
+                openFiles(app.host, files)
+                .Ok
+            })
+        opening.DependsOn("window")
+        opening.Reaches(.ContentReady)
+        opening.Reaches(.Interactive)
+        plan.Add($opening)
+        plan
+    }
+
+    fn present(&self) void {
+        const wanted = self.showNew
+        self.showNew = false
+        showWindow(self.host)
+        if wanted { GoTo("new") }
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        if sinty.IsOpenRequest(request) {
+            openFiles(self.host, request.Files())
+        } else {
+            self.present()
+        }
+    }
+
+    fn Shutdown(&self) void {
+        discard self.host
+        CancelDownloads()
+        KeepPosition()
+        SaveLibrary()
+        CancelSleep()
+        SaveState()
+        StopSession()
+        ReleasePlayer()
+        StopMpris()
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        discard self.host
+        SavePodcastsModel()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        self.resume = .Some(model.Copy())
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        discard self.host
+        if isPodcastsWindow(window) { "podcasts" } else { "" }
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard self.host
+        discard window
+        SavePodcastsWindow()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "podcasts" return .None
+        match OpenedWindow() {
+            Some(open): { open.Window.Destroy() }
+            None: {}
+        }
+        const window = adopt(self.host)
+        RestorePodcastsWindow(data)
+        const pending = replace self.resume with .None
+        match pending {
+            Some(model): { ResumePlayback(model) }
+            None: {}
+        }
+        .Some(window.Window)
+    }
+}
+
+fn isPodcastsWindow(window sit.Window) bool {
+    const open = OpenedWindow() else { return false }
+    sinty.WidgetKey(open.Window) == sinty.WidgetKey(window)
+}
+
+/// Opens a new window and looks for new episodes when the last look is an hour old.
+fn adopt(host sinty.AppHost) sinty.AppWindow {
+    const window = OpenPodcastsWindow(host)
+    if ShowCount() > 0 && unixNow() - LastRefresh() > 3600 { RefreshAll(true) }
+    window
+}
+
+fn showWindow(host sinty.AppHost) void {
+    match OpenedWindow() {
+        Some(open): { open.Present() }
+        None: { adopt(host).Present() }
+    }
+}
+
+fn quitAll() void {
+    const open = OpenedWindow() else { return }
+    open.Window.Close()
+}
+
+/// The value of a key in the query of an address.
+fn queryValue(query String, key String) String {
+    var rest = text.Copy(query)
+    while rest != "" {
+        const cut = texts.Cut(rest, "&")
+        const pair = texts.Cut(cut.Before, "=")
+        if pair.Before == key {
+            match gio.UriUnescape(pair.After, "", false) {
+                Some(value): { return value }
+                None: { return "" }
+            }
+        }
+        rest = text.Copy(cut.After)
+    }
+    ""
+}
+
+fn queryOf(link gio.UriParts) String {
+    var query = ""
+    cells.Look<String>(link.Query, fn(found String) void capture(&query) { query = text.Copy(found) })
+    query
+}
+
+fn openMomentLink(address String) void {
+    const link = gio.ParseUri(address) else {
+        gio.Warning("singularity-podcasts", "Podcasts: bad moment link " + address)
+        return
+    }
+    const query = queryOf(link)
+    const id = podcasts.EpisodeId { Show = queryValue(query, "show") Key = queryValue(query, "episode") }
+    OpenMoment(id, sinty.ParseInt(queryValue(query, "t")))
+}
+
+fn openFiles(host sinty.AppHost, files texts.List) void {
+    showWindow(host)
+    var at = 0
+    while at < files.Len() {
+        const address = files.At(at)
+        at += 1
+        const cut = texts.Cut(address, "://")
+        if !cut.Found continue
+        const scheme = texts.Lower(cut.Before)
+        if scheme == "sinty-podcasts" {
+            openMomentLink(address)
+            continue
+        }
+        if scheme == "itpc" || scheme == "pcast" || scheme == "feed" || scheme == "podcast" { Subscribe("https://" + cut.After, true) }
+        if scheme == "http" || scheme == "https" { Subscribe(address, true) }
+    }
+}
+
+/// Packs what plays for a move to another device.
+fn SavePodcastsModel() sinty.Variant {
+    var model = sinty.NewVariantBuilder("a{sv}")
+    var show = ""
+    var key = ""
+    match CurrentEpisode() {
+        Some(episode): {
+            show = text.Copy(episode.ShowUrl)
+            key = episode.Key()
+        }
+        None: {}
+    }
+    const position = if HasEpisode() { PlayerPosition() } else { 0 }
+    model.AddEntry("show", sinty.VariantText(show))
+    model.AddEntry("episode", sinty.VariantText(key))
+    model.AddEntry("position", sinty.VariantInt32(position))
+    model.AddEntry("playing", sinty.VariantBool(PlayerPlaying()))
+    model.AddEntry("rate", sinty.VariantDouble(PlayerRate()))
+    const mode = podcasts.SleepModeNumber(CurrentSleepMode())
+    model.AddEntry("sleep", sinty.VariantTuple2(sinty.VariantInt32(mode), sinty.VariantInt64(SleepTimeLeft())))
+    model.End()
+}
+
+fn playFromAction(host sinty.AppHost, value String) void {
+    const pair = texts.Cut(value, "\n")
+    if !pair.Found return
+    const id = podcasts.EpisodeId { Show = text.Copy(pair.Before) Key = text.Copy(pair.After) }
+    const known = FindEpisode(id).IsSome()
+    showWindow(host)
+    if known && !IsCurrent(id) { PlayId(id) }
+}
+
+fn addActions(host sinty.AppHost) void {
+    discard host.AddCommand("quit", fn() void { quitAll() })
+    discard host.AddCommand("settings", fn() void { discard sinty.OpenAppSettings("dev.sinty.podcasts") })
+    discard host.AddValueCommand("play-episode", "s", fn(value sinty.Variant) void capture(host) { playFromAction(host, value.Text()) })
+    discard host.AddCommand("show-new", fn() void capture(host) {
+        showWindow(host)
+        GoTo("new")
+    })
+}
+
+fn addAccels(application sinty.Application) void {
+    application.SetAccels("app.quit", ["<Control>q"])
+    application.SetAccels("app.settings", ["<Control>comma"])
+    application.SetAccels("win.go-queue", ["<Control>6"])
+    application.SetAccels("win.chapters", ["<Control><Shift>h"])
+    application.SetAccels("win.queue-next", ["<Control>Page_Down"])
+    application.SetAccels("win.chapter-prev", ["<Control>bracketleft"])
+    application.SetAccels("win.chapter-next", ["<Control>bracketright"])
+    application.SetAccels("win.sleep-timer", ["<Control>t"])
+    application.SetAccels("win.cancel-sleep", ["<Control><Shift>t"])
+    application.SetAccels("win.show-settings", ["<Control>p"])
+    application.SetAccels("win.close", ["<Control>w"])
+    application.SetAccels("win.toggle-sidebar", ["F9"])
+    application.SetAccels("win.normal-speed", ["<Control>0"])
+    application.SetAccels("win.play-pause", ["<Control>space"])
+    application.SetAccels("win.stop", ["<Control>period"])
+    application.SetAccels("win.add", ["<Control>n"])
+    application.SetAccels("win.import", ["<Control>o"])
+    application.SetAccels("win.export", ["<Control><Shift>s"])
+    application.SetAccels("win.find", ["<Control>f"])
+    application.SetAccels("win.refresh", ["<Control>r", "F5"])
+    application.SetAccels("win.back", ["<Alt>Left"])
+    application.SetAccels("win.go-shows", ["<Control>1"])
+    application.SetAccels("win.go-new", ["<Control>2"])
+    application.SetAccels("win.go-progress", ["<Control>3"])
+    application.SetAccels("win.go-downloads", ["<Control>4"])
+    application.SetAccels("win.go-discover", ["<Control>5"])
+    application.SetAccels("win.skip-back", ["<Control>Left"])
+    application.SetAccels("win.skip-forward", ["<Control>Right"])
+    application.SetAccels("win.faster", ["<Control>plus", "<Control>equal"])
+    application.SetAccels("win.slower", ["<Control>minus"])
+}
+
+fn line(label String, command String) sinty.MenuLine { sinty.NewMenuLine(label, command) }
+
+fn podcastsMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const file = sit.NewMenu()
+    file.AppendSection(.None, sinty.MenuOf([line(tr("Add Podcast…"), "win.add")]))
+    file.AppendSection(.None, sinty.MenuOf([
+        line(tr("Import Subscriptions…"), "win.import"), line(tr("Export Subscriptions…"), "win.export")
+    ]))
+    file.AppendSection(.None, sinty.MenuOf([line(tr("Close Window"), "win.close"), line(tr("Quit"), "app.quit")]))
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    const editing = sit.NewMenu()
+    editing.AppendSection(.None, sinty.MenuOf([line(tr("Find"), "win.find")]))
+    editing.AppendSection(.None, sinty.MenuOf([
+        line(tr("Mark All as Played"), "win.mark-all"), line(tr("Show Playback Settings…"), "win.show-settings"),
+        line(tr("Unsubscribe"), "win.unsubscribe")
+    ]))
+    editing.AppendSection(.None, sinty.MenuOf([line(tr("Clear Up Next"), "win.queue-clear")]))
+    editing.AppendSection(.None, sinty.MenuOf([line(tr("Settings"), "app.settings")]))
+    menu.AppendSubmenu(.Some(tr("Edit")), editing)
+    menu.AppendSubmenu(.Some(tr("View")), viewMenu())
+    menu.AppendSubmenu(.Some(tr("Playback")), playbackMenu())
+    menu.AppendSubmenu(.Some(tr("Help")), sinty.MenuOf([line(tr("About Podcasts"), "app.about")]))
+    menu
+}
+
+fn viewMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    menu.AppendSection(.None, sinty.MenuOf([
+        line(tr("Shows"), "win.go-shows"), line(tr("New Episodes"), "win.go-new"),
+        line(tr("In Progress"), "win.go-progress"), line(tr("Downloads"), "win.go-downloads"),
+        line(tr("Discover"), "win.go-discover"), line(tr("Up Next"), "win.go-queue")
+    ]))
+    menu.AppendSection(.None, sinty.MenuOf([line(tr("Back"), "win.back"), line(tr("Refresh"), "win.refresh")]))
+    menu.AppendSection(.None, sinty.MenuOf([
+        line(tr("Chapters"), "win.chapters"), line(tr("Show Sidebar"), "win.toggle-sidebar")
+    ]))
+    menu
+}
+
+fn playbackMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    menu.AppendSection(.None, sinty.MenuOf([line(tr("Play or Pause"), "win.play-pause"), line(tr("Stop"), "win.stop")]))
+    menu.AppendSection(.None, sinty.MenuOf([
+        line(tr("Skip Back 10 Seconds"), "win.skip-back"), line(tr("Skip Forward 30 Seconds"), "win.skip-forward"),
+        line(tr("Previous Chapter"), "win.chapter-prev"), line(tr("Next Chapter"), "win.chapter-next"),
+        line(tr("Next in Up Next"), "win.queue-next")
+    ]))
+    const effects = sit.NewMenu()
+    effects.AppendSubmenu(.Some(tr("Speed")), sinty.MenuOf([
+        line(tr("Faster"), "win.faster"), line(tr("Slower"), "win.slower"), line(tr("Normal Speed"), "win.normal-speed")
+    ]))
+    effects.Append(.Some(tr("Trim Silence")), .Some("win.trim-silence"))
+    effects.Append(.Some(tr("Voice Boost")), .Some("win.voice-boost"))
+    menu.AppendSection(.None, effects)
+    menu.AppendSection(.None, sinty.MenuOf([
+        line(tr("Sleep Timer…"), "win.sleep-timer"), line(tr("Cancel Sleep Timer"), "win.cancel-sleep")
+    ]))
+    menu
+}
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-podcasts", i18n.ProgramLocaleDirectory())
+    var options = sinty.NewAppOptions("singularity-podcasts")
+    options.Add("new-episodes", "", tr("Show the new episodes of your shows"), "")
+    match options.Settle(args) {
+        Some(status): { return status }
+        None: {}
+    }
+    sinty.RunApp<podcastsApp>("dev.sinty.podcasts", "singularity-podcasts", tr("Podcasts"), true, args,
+        fn(host sinty.AppHost) podcastsApp { podcastsApp { host = host showNew = false resume = .None } })
+}

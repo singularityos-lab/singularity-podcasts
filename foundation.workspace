@@ -1,0 +1,4 @@
+format foundation.workspace/v1
+member podcasts podcasts library
+member podcastswidget widget library
+member singularity-podcasts singularity-podcasts

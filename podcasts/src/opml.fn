@@ -1,0 +1,94 @@
+package podcasts
+
+import sinty.collections as col
+import sinty.xmldoc as xml
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+/// A subscription in a list exchanged with other apps.
+struct Outline implements col.Cloner<Outline> {
+    Title String
+    FeedUrl String
+    Link String
+
+    fn Clone(self) Outline {
+        Outline { Title = text.Copy(self.Title) FeedUrl = text.Copy(self.FeedUrl) Link = text.Copy(self.Link) }
+    }
+}
+
+/// Reads a subscription list from its text.
+fn ParseOpml(source String) Result<col.Vec<Outline>, FeedError> { ParseOpmlBytes(bytes.FromText(source)) }
+
+/// Reads a subscription list in the encoding it declares.
+fn ParseOpmlBytes(data bytes.Bytes) Result<col.Vec<Outline>, FeedError> {
+    const document = readDocument(data, documentOptions())
+    const root = document.Root()
+    if document.IsNull() || root.IsNull() || texts.Lower(root.Name()) != "opml" {
+        return .Err(.Invalid(tr("The file is not a valid OPML document.")))
+    }
+    var list = col.NewVec<Outline>()
+    collectOutlines(root, &list)
+    .Ok(list)
+}
+
+/// Gives the first of two attributes that is there.
+fn eitherAttribute(node xml.Node, first String, second String) String {
+    if node.Prop(first).IsSome() return attr(node, first)
+    attr(node, second)
+}
+
+fn collectOutlines(parent xml.Node, &list col.Vec<Outline>) void {
+    var node = parent.Children()
+    while !node.IsNull() {
+        if node.IsElement() {
+            if node.Named("outline") { addOutline(node, &list) }
+            collectOutlines(node, &list)
+        }
+        node = node.Next()
+    }
+}
+
+fn addOutline(node xml.Node, &list col.Vec<Outline>) void {
+    const url = eitherAttribute(node, "xmlUrl", "xmlurl")
+    if url == "" return
+    var known = false
+    list.Each(fn(at i32, outline Outline) void capture(&known, url) {
+        discard at
+        if text.Equal(outline.FeedUrl, url) { known = true }
+    })
+    if known return
+    list.Push(Outline { Title = eitherAttribute(node, "title", "text") FeedUrl = url Link = attr(node, "htmlUrl") })
+}
+
+fn escapedAttribute(value String) String { texts.Replace(gio.MarkupEscapeText(value), "\n", "&#10;") }
+
+/// Writes a subscription list dated now.
+fn WriteOpml(items col.Vec<Outline>, title String) String {
+    const now = gio.NewDateTimeNowUtc() else { return WriteOpmlDated(items, title, "") }
+    WriteOpmlAt(items, title, now)
+}
+
+fn WriteOpmlAt(items col.Vec<Outline>, title String, moment gio.DateTime) String {
+    const utc = moment.ToUtc() else { return WriteOpmlDated(items, title, "") }
+    const date = utc.Format("%a, %d %b %Y %H:%M:%S GMT") else { "" }
+    WriteOpmlDated(items, title, date)
+}
+
+fn WriteOpmlDated(items col.Vec<Outline>, title String, date String) String {
+    var pieces = texts.NewList()
+    pieces.Append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head>\n")
+    pieces.Append("    <title>" + escapedAttribute(title) + "</title>\n")
+    pieces.Append("    <dateCreated>" + date + "</dateCreated>\n  </head>\n  <body>\n")
+    items.Each(fn(at i32, item Outline) void capture(&pieces) {
+        discard at
+        const name = escapedAttribute(item.Title)
+        pieces.Append("    <outline type=\"rss\" text=\"" + name + "\" title=\"" + name + "\"")
+        pieces.Append(" xmlUrl=\"" + escapedAttribute(item.FeedUrl) + "\"")
+        if item.Link != "" { pieces.Append(" htmlUrl=\"" + escapedAttribute(item.Link) + "\"") }
+        pieces.Append("/>\n")
+    })
+    pieces.Append("  </body>\n</opml>\n")
+    texts.Join(pieces, "")
+}

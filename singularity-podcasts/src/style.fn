@@ -1,0 +1,155 @@
+package main
+
+import sit
+
+/// Adds the style of the app to the display.
+fn LoadStyle() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(podcastsCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+fn podcastsCss() String {
+    ".podcasts-grid {\n" +
+        "    padding: 8px 24px 32px 24px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-card {\n" +
+        "    padding: 8px;\n" +
+        "    border-radius: 18px;\n" +
+        "    background: transparent;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-card .podcasts-art {\n" +
+        "    box-shadow: 0 4px 14px alpha(black, 0.16);\n" +
+        "    transition: box-shadow 150ms ease;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-card:hover .podcasts-art {\n" +
+        "    box-shadow: 0 0 0 3px alpha(@accent_bg_color, 0.55), 0 6px 18px alpha(black, 0.18);\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-art-8 {\n" +
+        "    border-radius: 8px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-art-10 {\n" +
+        "    border-radius: 10px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-art-14 {\n" +
+        "    border-radius: 14px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-art-16 {\n" +
+        "    border-radius: 16px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-card-title {\n" +
+        "    font-weight: 700;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-badge {\n" +
+        "    font-size: 11px;\n" +
+        "    font-weight: 800;\n" +
+        "    padding: 2px 8px;\n" +
+        "    border-radius: 99px;\n" +
+        "    color: @accent_fg_color;\n" +
+        "    background-color: @accent_bg_color;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-page {\n" +
+        "    padding: 8px 24px 32px 24px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-page-title {\n" +
+        "    font-weight: 800;\n" +
+        "    font-size: 22px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-show-title {\n" +
+        "    font-weight: 800;\n" +
+        "    font-size: 24px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-list {\n" +
+        "    background: transparent;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-list > row {\n" +
+        "    border-radius: 12px;\n" +
+        "    padding: 8px 10px;\n" +
+        "    margin: 1px 0;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-list > row.podcasts-current {\n" +
+        "    background-color: alpha(@accent_bg_color, 0.12);\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-episode-title {\n" +
+        "    font-weight: 600;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-played .podcasts-episode-title {\n" +
+        "    opacity: 0.55;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-progress trough,\n" +
+        ".podcasts-progress progress {\n" +
+        "    min-height: 3px;\n" +
+        "    border-radius: 3px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-round {\n" +
+        "    border-radius: 99px;\n" +
+        "    min-width: 34px;\n" +
+        "    min-height: 34px;\n" +
+        "    padding: 0;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-player {\n" +
+        "    padding: 10px 18px;\n" +
+        "    border-top: 1px solid alpha(@borders, 0.6);\n" +
+        "    background-color: @window_bg_color;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-player-title {\n" +
+        "    font-weight: 700;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-player-time {\n" +
+        "    font-size: 12px;\n" +
+        "    font-feature-settings: \"tnum\";\n" +
+        "    opacity: 0.7;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-play {\n" +
+        "    border-radius: 99px;\n" +
+        "    min-width: 42px;\n" +
+        "    min-height: 42px;\n" +
+        "    padding: 0;\n" +
+        "    background-color: @accent_bg_color;\n" +
+        "    color: @accent_fg_color;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-speed {\n" +
+        "    font-feature-settings: \"tnum\";\n" +
+        "    font-weight: 700;\n" +
+        "    border-radius: 99px;\n" +
+        "    padding: 4px 10px;\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-description {\n" +
+        "    padding: 12px 14px;\n" +
+        "    border-radius: 12px;\n" +
+        "    background-color: alpha(@window_fg_color, 0.05);\n" +
+        "}\n" +
+        "\n" +
+        ".podcasts-toast {\n" +
+        "    padding: 8px 16px;\n" +
+        "    border-radius: 18px;\n" +
+        "    background-color: alpha(black, 0.75);\n" +
+        "    color: white;\n" +
+        "}\n"
+}

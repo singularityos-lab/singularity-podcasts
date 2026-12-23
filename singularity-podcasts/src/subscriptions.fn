@@ -1,0 +1,327 @@
+package main
+
+import podcasts
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.text
+import texts
+
+/// Fetches a feed without holding the window.
+fn fetchShow(url String, $done fn(Result<podcasts.Show, podcasts.NetError>) void) void {
+    const source = concurrent.NewCancellationSource()
+    const asked = text.Copy(url)
+    discard sinty.RunCancellable<Result<podcasts.Show, podcasts.NetError>>(
+        source.Token(),
+        fn(stop concurrent.Cancellation) Result<podcasts.Show, podcasts.NetError> capture($asked) { podcasts.FetchShow(asked, stop) },
+        $done
+    )
+}
+
+/// Follows the show of a feed address.
+fn Subscribe(url String, open bool) void {
+    if HasShow(url) {
+        if open { OpenShow(url) }
+        return
+    }
+    showToast(tr("Adding the podcast…"), 0)
+    fetchShow(url, fn(fetched Result<podcasts.Show, podcasts.NetError>) void capture(open) {
+        match fetched {
+            Ok(show): { finishSubscribe(show, open) }
+            Err(problem): {
+                hideToast()
+                ShowError(tr("Can't Add the Podcast"), podcasts.NetErrorText(problem))
+            }
+        }
+    })
+}
+
+fn finishSubscribe(show podcasts.Show, open bool) void {
+    if HasShow(show.FeedUrl) {
+        hideToast()
+        if open { OpenShow(show.FeedUrl) }
+        return
+    }
+    AddShow(show)
+    showToast(i18n.Fill1(tr("Subscribed to %s"), show.Title), 3)
+    if open { OpenShow(show.FeedUrl) } else { syncResults() }
+}
+
+fn newEpisodes(count i32) String { i18n.Fill1(trN("%d new episode", "%d new episodes", count), wholeText(count)) }
+
+/// Looks for new episodes of one show.
+fn RefreshShow(url String) void {
+    const known = text.Copy(url)
+    fetchShow(url, fn(fetched Result<podcasts.Show, podcasts.NetError>) void capture($known) {
+        match fetched {
+            Ok(fresh): {
+                const added = MergeShow(known, fresh)
+                SaveLibrary()
+                LibraryChanged()
+                showToast(if added > 0 { newEpisodes(added) } else { i18n.Fill1(tr("%s is up to date"), ShowTitle(known)) }, 3)
+            }
+            Err(problem): {
+                const message = podcasts.NetErrorText(problem)
+                setShowError(known, message)
+                rebuild()
+                ShowError(i18n.Fill1(tr("Could Not Refresh %s"), ShowTitle(known)), message)
+            }
+        }
+    })
+}
+
+/// What a refresh of every show found so far.
+struct refreshState {
+    waiting texts.List
+    workers i32
+    added i32
+    failed i32
+    problem String
+    quiet bool
+}
+
+@threadlocal
+var refreshes refreshState = refreshState { waiting = texts.NewList() workers = 0 added = 0 failed = 0 problem = "" quiet = true }
+
+fn setRefreshing(on bool) void { ui.Edit(fn(&state windowState) void capture(on) { state.refreshing = on }) }
+
+/// Looks for new episodes of every show, four at a time.
+fn RefreshAll(quiet bool) void {
+    if isRefreshing() || ShowCount() == 0 return
+    if !sinty.NetworkAvailable() {
+        if !quiet { ShowError(tr("You Are Offline"), tr("Offline.")) }
+        return
+    }
+    setRefreshing(true)
+    RetryFailedArtwork()
+    syncChrome()
+    if !quiet { showToast(tr("Looking for new episodes…"), 0) }
+    const count = ShowCount()
+    const workers = if count < 4 { count } else { 4 }
+    refreshes.Edit(fn(&state refreshState) void capture(quiet, workers) {
+        state.waiting = texts.NewList()
+        ShowList().Each(fn(at i32, show podcasts.Show) void capture(&state) {
+            discard at
+            state.waiting.Append(text.Copy(show.FeedUrl))
+        })
+        state.workers = workers
+        state.added = 0
+        state.failed = 0
+        state.problem = ""
+        state.quiet = quiet
+    })
+    var started = 0
+    while started < workers {
+        refreshNextShow()
+        started += 1
+    }
+}
+
+fn takeWaiting() String {
+    refreshes.Edit(fn(&state refreshState) String {
+        if state.waiting.Len() == 0 return ""
+        const url = state.waiting.At(0)
+        state.waiting = state.waiting.WithoutAt(0)
+        url
+    })
+}
+
+fn refreshNextShow() void {
+    const url = takeWaiting()
+    if url == "" {
+        const left = refreshes.Edit(fn(&state refreshState) i32 {
+            state.workers -= 1
+            state.workers
+        })
+        if left == 0 {
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+                finishRefresh()
+                false
+            })
+        }
+        return
+    }
+    const known = text.Copy(url)
+    fetchShow(url, fn(fetched Result<podcasts.Show, podcasts.NetError>) void capture($known) {
+        match fetched {
+            Ok(fresh): {
+                const added = if HasShow(known) { MergeShow(known, fresh) } else { 0 }
+                refreshes.Edit(fn(&state refreshState) void capture(added) { state.added += added })
+            }
+            Err(problem): {
+                const message = podcasts.NetErrorText(problem)
+                setShowError(known, message)
+                refreshes.Edit(fn(&state refreshState) void capture(message) {
+                    state.failed += 1
+                    state.problem = text.Copy(message)
+                })
+            }
+        }
+        refreshNextShow()
+    })
+}
+
+fn finishRefresh() void {
+    RefreshedNow()
+    SaveLibrary()
+    setRefreshing(false)
+    LibraryChanged()
+    const added = refreshes.With(fn(state refreshState) i32 { state.added })
+    const failed = refreshes.With(fn(state refreshState) i32 { state.failed })
+    const quiet = refreshes.With(fn(state refreshState) bool { state.quiet })
+    if failed > 0 && failed == ShowCount() {
+        const problem = refreshes.With(fn(state refreshState) String { text.Copy(state.problem) })
+        if quiet { hideToast() } else { ShowError(tr("Could Not Refresh"), problem) }
+        return
+    }
+    if added > 0 {
+        showToast(newEpisodes(added), 3)
+        return
+    }
+    if quiet return
+    showToast(if failed > 0 {
+        i18n.Fill1(trN("%d show could not be refreshed", "%d shows failed to refresh", failed), wholeText(failed))
+    } else {
+        tr("Everything is up to date")
+    }, 3)
+}
+
+/// Asks for a file of subscriptions and follows its shows.
+fn ImportOpml() void {
+    const w = parts() else { return }
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(tr("Import Subscriptions"))
+    const filter = sit.NewFileFilter()
+    filter.SetName(tr("OPML Files"))
+    filter.AddSuffix("opml")
+    filter.AddSuffix("xml")
+    filter.AddMimeType("text/x-opml+xml")
+    dialog.SetFilters([filter])
+    dialog.OpenAsync(.Some(w.window.Window), .None, fn(asked sit.FileDialog, $result sit.FileDialogResult) void {
+        const path = asked.OpenFinish($result) else { return }
+        importFile(path)
+    })
+}
+
+/// What an import of subscriptions did so far.
+struct importRun {
+    waiting col.Vec<podcasts.Outline>
+    total i32
+    done i32
+    added i32
+    failed texts.List
+}
+
+@threadlocal
+var imports importRun = importRun { waiting = col.NewVec<podcasts.Outline>() total = 0 done = 0 added = 0 failed = texts.NewList() }
+
+fn readOutlines(path String) Result<col.Vec<podcasts.Outline>, String> {
+    const data = gio.FileGetContents(path) else problem { return .Err(text.Copy(problem.Message)) }
+    match podcasts.ParseOpmlBytes(data) {
+        Ok(outlines): { return .Ok(col.CloneVec<podcasts.Outline>(outlines)) }
+        Err(problem): { return .Err(podcasts.FeedErrorText(problem)) }
+    }
+}
+
+fn importFile(path String) void {
+    const outlines = readOutlines(path) else problem {
+        ShowError(tr("Could Not Import"), problem)
+        return
+    }
+    var waiting = col.NewVec<podcasts.Outline>()
+    outlines.Each(fn(at i32, outline podcasts.Outline) void capture(&waiting) {
+        discard at
+        if !HasShow(outline.FeedUrl) { waiting.Push(outline.Clone()) }
+    })
+    if waiting.Len() == 0 {
+        ShowError(tr("Nothing to Import"), if outlines.Len() == 0 {
+            tr("The file does not contain any podcast feeds.")
+        } else {
+            tr("Already subscribed to every show in this file.")
+        })
+        return
+    }
+    if !sinty.NetworkAvailable() {
+        ShowError(tr("You Are Offline"), tr("Offline."))
+        return
+    }
+    var pending Option<col.Vec<podcasts.Outline>> = .Some($waiting)
+    imports.Edit(fn(&state importRun) void capture(&pending) {
+        const list = replace pending with .None else { return }
+        state.total = list.Len()
+        state.waiting = $list
+        state.done = 0
+        state.added = 0
+        state.failed = texts.NewList()
+    })
+    importNext()
+}
+
+fn importNext() void {
+    const done = imports.With(fn(state importRun) i32 { state.done })
+    const total = imports.With(fn(state importRun) i32 { state.total })
+    if done >= total {
+        finishImport()
+        return
+    }
+    showToast(i18n.Fill2(tr("Importing %d of %d…"), wholeText(done + 1), wholeText(total)), 0)
+    const outline = imports.With(fn(state importRun) podcasts.Outline capture(done) { col.At(state.waiting, done) })
+    const name = if outline.Title != "" { text.Copy(outline.Title) } else { text.Copy(outline.FeedUrl) }
+    fetchShow(outline.FeedUrl, fn(fetched Result<podcasts.Show, podcasts.NetError>) void capture($name) {
+        var added = 0
+        var failed = false
+        match fetched {
+            Ok(show): {
+                if !HasShow(show.FeedUrl) {
+                    AddShow(show)
+                    added = 1
+                }
+            }
+            Err(_): { failed = true }
+        }
+        imports.Edit(fn(&state importRun) void capture(added, failed, name) {
+            state.done += 1
+            state.added += added
+            if failed { state.failed.Append(text.Copy(name)) }
+        })
+        importNext()
+    })
+}
+
+fn finishImport() void {
+    hideToast()
+    const added = imports.With(fn(state importRun) i32 { state.added })
+    const failed = imports.With(fn(state importRun) String { texts.Join(state.failed, "\n") })
+    if failed != "" {
+        ShowError(i18n.Fill1(trN("%d Show Imported", "%d Shows Imported", added), wholeText(added)),
+            i18n.Fill1(tr("Couldn't add these shows:\n%s"), failed))
+    } else {
+        showToast(i18n.Fill1(trN("%d show imported", "%d shows imported", added), wholeText(added)), 3)
+    }
+    if section() != "discover" { GoTo("shows") }
+}
+
+/// Asks where to save the subscriptions and writes them.
+fn ExportOpml() void {
+    const w = parts() else { return }
+    if ShowCount() == 0 {
+        ShowError(tr("Nothing to Export"), tr("Subscribe to some shows first."))
+        return
+    }
+    const dialog = sit.NewFileDialog()
+    dialog.SetTitle(tr("Export Subscriptions"))
+    dialog.SetInitialName(tr("Podcasts") + ".opml")
+    dialog.SaveAsync(.Some(w.window.Window), .None, fn(asked sit.FileDialog, $result sit.FileDialogResult) void {
+        const path = asked.SaveFinish($result) else { return }
+        const outlines = WithLibrary<col.Vec<podcasts.Outline>>(fn(library podcasts.Library) col.Vec<podcasts.Outline> { library.Outlines() })
+        const count = outlines.Len()
+        match gio.FileSetContents(path, bytes.FromText(podcasts.WriteOpml(outlines, tr("Podcasts")))) {
+            Ok: { showToast(i18n.Fill1(trN("%d show exported", "%d shows exported", count), wholeText(count)), 3) }
+            Err(problem): { ShowError(tr("Could Not Export"), problem.Message) }
+        }
+    })
+}

@@ -1,0 +1,679 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+/// Why a request of the agent is turned down.
+struct refusal {
+    failure sinty.IntentFailure
+    message String
+}
+
+fn refuse(failure sinty.IntentFailure, message String) refusal { refusal { failure = failure message = text.Copy(message) } }
+
+fn answerWith(call sinty.AgentCall, result Result<String, refusal>) void {
+    match result {
+        Ok(data): { sinty.ReplyIntent(call, data) }
+        Err(problem): { sinty.FailIntent(call, problem.failure, problem.message) }
+    }
+}
+
+fn argumentsOf(call sinty.AgentCall) json.Members {
+    const parsed = tree.Parse(call.Arguments) else { return json.NewMembers() }
+    match parsed {
+        Object(found): json.MembersOf($found)
+        _: json.NewMembers()
+    }
+}
+
+fn textArgument(call sinty.AgentCall, key String) String {
+    var fields = argumentsOf(call)
+    const value = fields.Take(key) else { return "" }
+    const found = json.TextOf(value) else { return "" }
+    texts.Trim(found)
+}
+
+fn hasArgument(call sinty.AgentCall, key String) bool { argumentsOf(call).Has(key) }
+
+fn flagArgument(call sinty.AgentCall, key String, fallback bool) bool { argumentsOf(call).BoolOr(key, fallback) }
+
+fn realArgument(call sinty.AgentCall, key String) f64 {
+    var fields = argumentsOf(call)
+    const value = fields.Take(key) else { return 0.0 }
+    json.DoubleOf(value)
+}
+
+fn wholeArgument(call sinty.AgentCall, key String) i32 { sinty.TruncateToInt(realArgument(call, key)) }
+
+fn wholeText(value i32) String { format.I32(value) }
+
+fn stateName(state PlayState) String {
+    match state {
+        Loading: "loading"
+        Playing: "playing"
+        Paused: "paused"
+        Stopped: "stopped"
+    }
+}
+
+fn addText(&writer json.Writer, name String, value String) void {
+    writer.SetMemberName(name)
+    writer.AddStringValue(value)
+}
+
+fn addWhole(&writer json.Writer, name String, value i32) void {
+    writer.SetMemberName(name)
+    writer.AddIntValue(i64.From(value))
+}
+
+fn addFlag(&writer json.Writer, name String, value bool) void {
+    writer.SetMemberName(name)
+    writer.AddBooleanValue(value)
+}
+
+fn findWantedShow(wanted String) Result<podcasts.Show, refusal> {
+    if wanted == "" return .Err(refuse(.InvalidArgument, "give the show title or feed address"))
+    match WholeShow(wanted) {
+        Some(found): { return .Ok(found) }
+        None: {}
+    }
+    const folded = gio.Utf8Casefold(wanted)
+    const shows = ShowList()
+    var close = ""
+    var at = 0
+    while at < shows.Len() {
+        const show = col.At(shows, at)
+        at += 1
+        const title = gio.Utf8Casefold(show.Title)
+        if title == folded return wholeOr(show.FeedUrl, wanted)
+        if close == "" && text.Contains(title, folded) { close = text.Copy(show.FeedUrl) }
+    }
+    wholeOr(close, wanted)
+}
+
+fn wholeOr(url String, wanted String) Result<podcasts.Show, refusal> {
+    match WholeShow(url) {
+        Some(found): .Ok(found)
+        None: .Err(refuse(.NotFound, "no subscribed show " + wanted + "; see podcasts_shows"))
+    }
+}
+
+fn agentEpisodeId(episode podcasts.Episode) String { episode.ShowUrl + "#" + episode.Key() }
+
+/// The place of the last # of a text, or 0.
+fn lastHash(value String) u64 {
+    var at = text.ByteLen(value)
+    while at > 0 {
+        at -= 1
+        if texts.ByteAt(value, at) == 35 return at
+    }
+    0
+}
+
+fn findWantedEpisode(wanted String) Result<podcasts.Episode, refusal> {
+    const at = lastHash(wanted)
+    if at > 0 {
+        const id = podcasts.EpisodeId { Show = texts.Slice(wanted, 0, at) Key = texts.Slice(wanted, at + 1, text.ByteLen(wanted)) }
+        match FindEpisode(id) {
+            Some(found): { return .Ok(found) }
+            None: {}
+        }
+    }
+    const folded = gio.Utf8Casefold(wanted)
+    const found = WithLibrary<Option<podcasts.Episode>>(fn(library podcasts.Library) Option<podcasts.Episode> capture(folded) {
+        var hit Option<podcasts.Episode> = .None
+        library.Shows.Each(fn(at i32, show podcasts.Show) void capture(&hit, folded) {
+            discard at
+            show.Episodes.Each(fn(place i32, episode podcasts.Episode) void capture(&hit, folded) {
+                discard place
+                if hit.IsNone() && gio.Utf8Casefold(episode.Title) == folded { hit = .Some(episode.Clone()) }
+            })
+        })
+        hit
+    })
+    match found {
+        Some(episode): .Ok(episode)
+        None: .Err(refuse(.NotFound, "no episode " + wanted + "; take the id from podcasts_episodes"))
+    }
+}
+
+fn addShowFacts(&writer json.Writer, show podcasts.Show) void {
+    writer.BeginObject()
+    addText(&writer, "title", show.Title)
+    if show.Author != "" { addText(&writer, "author", show.Author) }
+    addText(&writer, "feed", show.FeedUrl)
+    addWhole(&writer, "episodes", show.Episodes.Len())
+    addWhole(&writer, "unplayed", show.Unplayed())
+    if show.Error != "" { addText(&writer, "last_error", show.Error) }
+    writer.EndObject()
+}
+
+fn addEpisodeFacts(&writer json.Writer, episode podcasts.Episode) void {
+    writer.BeginObject()
+    addText(&writer, "id", agentEpisodeId(episode))
+    addText(&writer, "title", episode.Title)
+    match FindShow(episode.ShowUrl) {
+        Some(show): { addText(&writer, "show", show.Title) }
+        None: {}
+    }
+    if episode.Published > 0 { addText(&writer, "published", dayText(episode.Published)) }
+    if episode.Duration > 0 { addWhole(&writer, "minutes", episode.Duration / 60) }
+    addFlag(&writer, "played", episode.Played)
+    if episode.InProgress() { addWhole(&writer, "minutes_left", episode.Remaining() / 60) }
+    if episode.IsDownloaded() { addFlag(&writer, "downloaded", true) }
+    if QueueIndex(episode.Id()) >= 0 { addFlag(&writer, "queued", true) }
+    writer.EndObject()
+}
+
+fn dayText(stamp i64) String {
+    const moment = gio.NewDateTimeFromUnixLocal(stamp) else { return "" }
+    const written = moment.Format("%F") else { return "" }
+    written
+}
+
+fn addNow(&writer json.Writer) void {
+    addText(&writer, "state", stateName(PlayerPhase()))
+    match CurrentEpisode() {
+        Some(episode): {
+            addText(&writer, "episode", episode.Title)
+            addWhole(&writer, "position_seconds", PlayerPosition())
+            if PlayerDuration() > 0 { addWhole(&writer, "duration_seconds", PlayerDuration()) }
+        }
+        None: {}
+    }
+    writer.SetMemberName("speed")
+    writer.AddDoubleValue(PlayerRate())
+    addWhole(&writer, "queue", QueueCount())
+}
+
+fn heldCall(host sinty.AppHost, call sinty.AgentCall) sinty.AgentCall {
+    host.Hold()
+    sinty.KeepAgentCall(call)
+}
+
+fn searchFor(host sinty.AppHost, call sinty.AgentCall) void {
+    const term = textArgument(call, "query")
+    if term == "" {
+        sinty.FailIntent(call, .InvalidArgument, "give what to look for")
+        return
+    }
+    const kept = heldCall(host, call)
+    const source = concurrent.NewCancellationSource()
+    discard sinty.RunCancellable<Result<col.Vec<podcasts.SearchResult>, podcasts.NetError>>(
+        source.Token(),
+        fn(stop concurrent.Cancellation) Result<col.Vec<podcasts.SearchResult>, podcasts.NetError> capture($term) {
+            podcasts.SearchShows(term, stop)
+        },
+        fn(found Result<col.Vec<podcasts.SearchResult>, podcasts.NetError>) void capture(host, $kept) {
+            match found {
+                Ok(results): { sinty.ReplyIntent(kept, resultsText(results)) }
+                Err(problem): { sinty.FailIntent(kept, .Failed, podcasts.NetErrorText(problem)) }
+            }
+            host.Release()
+        }
+    )
+}
+
+fn resultsText(results col.Vec<podcasts.SearchResult>) String {
+    var writer = json.NewWriter(false)
+    writer.BeginArray()
+    var at = 0
+    while at < results.Len() && at < 15 {
+        const result = col.At(results, at)
+        at += 1
+        writer.BeginObject()
+        addText(&writer, "title", result.Title)
+        if result.Author != "" { addText(&writer, "author", result.Author) }
+        if result.Genre != "" { addText(&writer, "genre", result.Genre) }
+        if result.Episodes > 0 { addWhole(&writer, "episodes", result.Episodes) }
+        addText(&writer, "feed", result.FeedUrl)
+        addFlag(&writer, "subscribed", HasShow(result.FeedUrl))
+        writer.EndObject()
+    }
+    writer.EndArray()
+    writer.Text()
+}
+
+fn subscribeTo(host sinty.AppHost, call sinty.AgentCall) void {
+    const url = podcasts.NormalizeUrl(textArgument(call, "feed"))
+    if !podcasts.LooksLikeUrl(url) {
+        sinty.FailIntent(call, .InvalidArgument, "give the feed address from podcasts_search")
+        return
+    }
+    if HasShow(url) {
+        answerWith(call, subscribedText(url))
+        return
+    }
+    const kept = heldCall(host, call)
+    const source = concurrent.NewCancellationSource()
+    discard sinty.RunCancellable<Result<podcasts.Show, podcasts.NetError>>(
+        source.Token(),
+        fn(stop concurrent.Cancellation) Result<podcasts.Show, podcasts.NetError> capture($url) { podcasts.FetchShow(url, stop) },
+        fn(fetched Result<podcasts.Show, podcasts.NetError>) void capture(host, $kept) {
+            match fetched {
+                Ok(show): {
+                    if !HasShow(show.FeedUrl) { AddShow(show) }
+                    answerWith(kept, subscribedText(show.FeedUrl))
+                }
+                Err(problem): { sinty.FailIntent(kept, .Failed, podcasts.NetErrorText(problem)) }
+            }
+            host.Release()
+        }
+    )
+}
+
+/// Tells whether the saved library has a show.
+fn savedHasShow(url String) bool { podcasts.OpenLibrary(podcasts.DataFile("library.json")).HasShow(url) }
+
+fn subscribedText(url String) Result<String, refusal> {
+    if !savedHasShow(url) return .Err(refuse(.Failed, "the subscription was not saved"))
+    const show = WholeShow(url) else { return .Err(refuse(.Failed, "the subscription was not saved")) }
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    writer.SetMemberName("subscribed")
+    addShowFacts(&writer, show)
+    addText(&writer, "undo", "podcasts_unsubscribe with show " + show.FeedUrl)
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+/// How a look for new episodes of every show is going.
+struct agentRefresh {
+    todo texts.List
+    added i32
+    failed texts.List
+}
+
+fn refreshShows(host sinty.AppHost, call sinty.AgentCall) void {
+    const kept = heldCall(host, call)
+    var todo = texts.NewList()
+    ShowList().Each(fn(at i32, show podcasts.Show) void capture(&todo) {
+        discard at
+        todo.Append(text.Copy(show.FeedUrl))
+    })
+    refreshNext(host, kept, agentRefresh { todo = todo added = 0 failed = texts.NewList() })
+}
+
+fn refreshNext(host sinty.AppHost, call sinty.AgentCall, run agentRefresh) void {
+    if run.todo.Len() == 0 {
+        SaveLibrary()
+        LibraryChanged()
+        host.Release()
+        sinty.ReplyIntent(call, refreshedText(run))
+        return
+    }
+    const url = run.todo.At(0)
+    const known = text.Copy(url)
+    const left = run.todo.WithoutAt(0)
+    const failed = run.failed.Copy()
+    const added = run.added
+    const kept = sinty.KeepAgentCall(call)
+    const source = concurrent.NewCancellationSource()
+    discard sinty.RunCancellable<Result<podcasts.Show, podcasts.NetError>>(
+        source.Token(),
+        fn(stop concurrent.Cancellation) Result<podcasts.Show, podcasts.NetError> capture($url) { podcasts.FetchShow(url, stop) },
+        fn(fetched Result<podcasts.Show, podcasts.NetError>) void capture(host, $kept, $known, $left, $failed, added) {
+            var names = failed.Copy()
+            var count = added
+            match fetched {
+                Ok(show): {
+                    count += MergeShow(known, show)
+                    setShowError(known, "")
+                }
+                Err(problem): {
+                    setShowError(known, podcasts.NetErrorText(problem))
+                    names.Append(ShowTitle(known))
+                }
+            }
+            refreshNext(host, kept, agentRefresh { todo = left.Copy() added = count failed = names })
+        }
+    )
+}
+
+fn setShowError(url String, problem String) void {
+    EditShow(url, fn(&show podcasts.Show) void capture(problem) { show.Error = text.Copy(problem) })
+}
+
+fn refreshedText(run agentRefresh) String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addWhole(&writer, "new_episodes", run.added)
+    writer.SetMemberName("failed")
+    writer.BeginArray()
+    var at = 0
+    while at < run.failed.Len() {
+        writer.AddStringValue(run.failed.At(at))
+        at += 1
+    }
+    writer.EndArray()
+    writer.EndObject()
+    writer.Text()
+}
+
+/// The address an episode plays from: its file when there is one.
+fn EpisodeUri(episode podcasts.Episode) String {
+    if episode.IsDownloaded() { gio.FilenameToUri(episode.DownloadPath) } else { text.Copy(episode.AudioUrl) }
+}
+
+/// Plays an episode without the window.
+fn playForAgent(wanted podcasts.Episode) void {
+    const id = wanted.Id()
+    if wanted.Played {
+        EditEpisode(id, fn(&episode podcasts.Episode) void {
+            episode.Played = false
+            episode.Position = 0
+        })
+    }
+    const episode = FindEpisode(id) else { return }
+    PresetRate(rateOf(FindShow(episode.ShowUrl)))
+    Dequeue(id)
+    HoldForPlayback()
+    OpenEpisode(episode, EpisodeUri(episode), true)
+    if episode.Position > 0 { SeekTo(episode.Position) }
+}
+
+fn episodeToPlay(call sinty.AgentCall) Result<podcasts.Episode, refusal> {
+    const wanted = textArgument(call, "episode")
+    if wanted != "" return findWantedEpisode(wanted)
+    const title = textArgument(call, "show")
+    if title != "" {
+        const found = findWantedShow(title) else problem { return .Err(problem) }
+        var show = found
+        if show.Episodes.Len() == 0 return .Err(refuse(.NotFound, show.Title + " has no episodes"))
+        show.Sort()
+        return .Ok(col.At(show.Episodes, 0))
+    }
+    const queued = QueuedEpisodes()
+    if queued.Len() > 0 return .Ok(col.At(queued, 0))
+    const started = WithLibrary<col.Vec<podcasts.Episode>>(fn(library podcasts.Library) col.Vec<podcasts.Episode> { library.InProgress() })
+    if started.Len() > 0 return .Ok(col.At(started, 0))
+    .Err(refuse(.NotFound, "nothing queued or in progress; name an episode or a show"))
+}
+
+fn play(host sinty.AppHost, call sinty.AgentCall) void {
+    const episode = episodeToPlay(call) else problem {
+        sinty.FailIntent(call, problem.failure, problem.message)
+        return
+    }
+    if !episode.IsDownloaded() && !sinty.NetworkAvailable() {
+        sinty.FailIntent(call, .Failed, "offline, and the episode is not downloaded")
+        return
+    }
+    const kept = heldCall(host, call)
+    playForAgent(episode)
+    if !PhaseIs(.Loading) {
+        answerPlay(host, kept)
+        return
+    }
+    var turns = 0
+    discard sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool capture(host, $kept, var turns) {
+        turns += 1
+        if turns < 60 && PhaseIs(.Loading) return true
+        answerPlay(host, kept)
+        false
+    })
+}
+
+fn answerPlay(host sinty.AppHost, call sinty.AgentCall) void {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addNow(&writer)
+    if !PhaseIs(.Playing) { addFlag(&writer, "verified", false) }
+    addText(&writer, "undo", "podcasts_control with action pause")
+    writer.EndObject()
+    sinty.ReplyIntent(call, writer.Text())
+    host.Release()
+}
+
+fn hasDownload(id podcasts.EpisodeId) bool {
+    const episode = FindEpisode(id) else { return false }
+    episode.IsDownloaded()
+}
+
+fn download(host sinty.AppHost, call sinty.AgentCall) void {
+    const episode = findWantedEpisode(textArgument(call, "episode")) else problem {
+        sinty.FailIntent(call, problem.failure, problem.message)
+        return
+    }
+    const kept = heldCall(host, call)
+    const id = episode.Id()
+    const title = text.Copy(episode.Title)
+    if hasDownload(id) {
+        answerDownload(host, kept, title, true)
+        return
+    }
+    StartDownload(episode)
+    var turns = 0
+    discard sit.AddTimeout(sit.PriorityDefault(), 500, fn() bool capture(host, $kept, $id, $title, var turns) {
+        turns += 1
+        const done = hasDownload(id)
+        if turns < 1200 && !done return true
+        answerDownload(host, kept, title, done)
+        false
+    })
+}
+
+fn answerDownload(host sinty.AppHost, call sinty.AgentCall, title String, done bool) void {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addText(&writer, "episode", title)
+    addFlag(&writer, "downloaded", done)
+    if done {
+        addText(&writer, "undo", "podcasts_delete_download with the same episode")
+    } else {
+        addText(&writer, "note", "still downloading")
+    }
+    writer.EndObject()
+    sinty.ReplyIntent(call, writer.Text())
+    host.Release()
+}
+
+fn showsText() String {
+    WithLibrary<String>(fn(library podcasts.Library) String {
+        var writer = json.NewWriter(false)
+        writer.BeginArray()
+        library.Shows.Each(fn(at i32, show podcasts.Show) void capture(&writer) {
+            discard at
+            addShowFacts(&writer, show)
+        })
+        writer.EndArray()
+        writer.Text()
+    })
+}
+
+fn listedEpisodes(call sinty.AgentCall) Result<col.Vec<podcasts.Episode>, refusal> {
+    const wanted = textArgument(call, "show")
+    if wanted != "" {
+        const found = findWantedShow(wanted) else problem { return .Err(problem) }
+        var show = found
+        show.Sort()
+        return .Ok(col.CloneVec<podcasts.Episode>(show.Episodes))
+    }
+    const list = textArgument(call, "list")
+    if list == "queue" return .Ok(QueuedEpisodes())
+    .Ok(WithLibrary<col.Vec<podcasts.Episode>>(fn(library podcasts.Library) col.Vec<podcasts.Episode> capture(list) {
+        if list == "in_progress" return library.InProgress()
+        if list == "downloaded" return library.Downloaded()
+        library.Latest(200)
+    }))
+}
+
+fn episodesText(call sinty.AgentCall) Result<String, refusal> {
+    const limit = if hasArgument(call, "limit") { sinty.TruncateToInt(reals.Clamped(realArgument(call, "limit"), 1.0, 100.0)) } else { 15 }
+    const unplayed = flagArgument(call, "unplayed", false)
+    const listed = listedEpisodes(call) else problem { return .Err(problem) }
+    var writer = json.NewWriter(false)
+    writer.BeginArray()
+    var written = 0
+    var at = 0
+    while at < listed.Len() && written < limit {
+        const episode = col.At(listed, at)
+        at += 1
+        if unplayed && episode.Played { continue }
+        written += 1
+        addEpisodeFacts(&writer, episode)
+    }
+    writer.EndArray()
+    .Ok(writer.Text())
+}
+
+fn unsubscribeFrom(call sinty.AgentCall) Result<String, refusal> {
+    const show = findWantedShow(textArgument(call, "show")) else problem { return .Err(problem) }
+    match CurrentEpisode() {
+        Some(episode): { if episode.ShowUrl == show.FeedUrl { StopPlayer() } }
+        None: {}
+    }
+    show.Episodes.Each(fn(at i32, episode podcasts.Episode) void {
+        discard at
+        const id = episode.Id()
+        if QueueIndex(id) >= 0 { Dequeue(id) }
+        if episode.IsDownloaded() { DropDownload(id) }
+    })
+    RemoveShow(show.FeedUrl)
+    if savedHasShow(show.FeedUrl) return .Err(refuse(.Failed, show.Title + " is still subscribed"))
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addText(&writer, "unsubscribed", show.Title)
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+fn runAction(command String) bool {
+    if command == "pause" { PausePlayer() }
+    if command == "resume" { PlayPlayer() }
+    if command == "stop" { StopPlayer() }
+    command == "pause" || command == "resume" || command == "stop"
+}
+
+fn control(call sinty.AgentCall) Result<String, refusal> {
+    const beforeRate = PlayerRate()
+    const beforePosition = PlayerPosition()
+    const command = textArgument(call, "action")
+    const acted = runAction(command)
+    if !acted && command != "" return .Err(refuse(.InvalidArgument, "unknown action " + command))
+    const skips = hasArgument(call, "skip_seconds")
+    const seeks = hasArgument(call, "seek_seconds")
+    const paces = hasArgument(call, "speed")
+    if skips { SkipPlayer(wholeArgument(call, "skip_seconds")) }
+    if seeks { SeekTo(wholeArgument(call, "seek_seconds")) }
+    if paces { ChangeRate(reals.Clamped(realArgument(call, "speed"), 0.5, 3.0)) }
+    if !acted && !skips && !seeks && !paces {
+        return .Err(refuse(.InvalidArgument, "give an action, skip_seconds, seek_seconds or speed"))
+    }
+    if !HasEpisode() && command != "stop" return .Err(refuse(.NotFound, "nothing is playing"))
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addNow(&writer)
+    if paces { addText(&writer, "undo", "podcasts_control with speed " + reals.General(beforeRate, 6)) }
+    if !paces && (skips || seeks) { addText(&writer, "undo", "podcasts_control with seek_seconds " + wholeText(beforePosition)) }
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+fn queueEpisode(call sinty.AgentCall) Result<String, refusal> {
+    const episode = findWantedEpisode(textArgument(call, "episode")) else problem { return .Err(problem) }
+    const id = episode.Id()
+    const remove = flagArgument(call, "remove", false)
+    const first = !remove && flagArgument(call, "next", false)
+    if remove { Dequeue(id) }
+    if first { EnqueueNext(id) }
+    if !remove && !first { Enqueue(id) }
+    const at = QueueIndex(id)
+    if (at >= 0) == remove return .Err(refuse(.Failed, "the queue did not change"))
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addText(&writer, "episode", episode.Title)
+    addWhole(&writer, "position", if remove { -1 } else { at + 1 })
+    addWhole(&writer, "queue", QueueCount())
+    addText(&writer, "undo", if remove { "podcasts_queue with the same episode" } else { "podcasts_queue with remove true" })
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+fn markPlayed(call sinty.AgentCall) Result<String, refusal> {
+    const episode = findWantedEpisode(textArgument(call, "episode")) else problem { return .Err(problem) }
+    const played = flagArgument(call, "played", true)
+    const before = episode.Played
+    SetPlayed(episode.Id(), played)
+    SaveLibrary()
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addText(&writer, "episode", episode.Title)
+    addFlag(&writer, "played", played)
+    addText(&writer, "undo", if before { "podcasts_mark_played with played true" } else { "podcasts_mark_played with played false" })
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+fn deleteDownload(call sinty.AgentCall) Result<String, refusal> {
+    const episode = findWantedEpisode(textArgument(call, "episode")) else problem { return .Err(problem) }
+    if !episode.IsDownloaded() return .Err(refuse(.NotFound, episode.Title + " is not downloaded"))
+    DropDownload(episode.Id())
+    if hasDownload(episode.Id()) return .Err(refuse(.Failed, "the file is still there"))
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addText(&writer, "deleted_download", episode.Title)
+    addText(&writer, "undo", "podcasts_download with the same episode")
+    writer.EndObject()
+    .Ok(writer.Text())
+}
+
+fn nowText() String {
+    var writer = json.NewWriter(false)
+    writer.BeginObject()
+    addNow(&writer)
+    writer.EndObject()
+    writer.Text()
+}
+
+fn emptySchema() String { "{\"type\":\"object\",\"properties\":{}}" }
+
+fn episodeSchema() String { "{\"type\":\"object\",\"properties\":{\"episode\":{\"type\":\"string\"}},\"required\":[\"episode\"]}" }
+
+/// Offers the podcasts to the agent of the desktop.
+fn InstallIntents(host sinty.AppHost) void {
+    host.AddIntent("podcasts_search", "Find podcasts to subscribe to, by name or topic.",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+        .Read, fn(call sinty.AgentCall) void capture(host) { searchFor(host, call) })
+    host.AddIntent("podcasts_shows", "The podcasts the person subscribes to, with how many episodes are unplayed.",
+        emptySchema(), .Read, fn(call sinty.AgentCall) void { sinty.ReplyIntent(call, showsText()) })
+    host.AddIntent("podcasts_episodes", "Episodes of one show, or the latest across all shows, or the ones in progress, the queue or downloaded.",
+        "{\"type\":\"object\",\"properties\":{\"show\":{\"type\":\"string\"},\"list\":{\"type\":\"string\",\"enum\":[\"latest\",\"in_progress\",\"queue\",\"downloaded\"]},\"unplayed\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}",
+        .Read, fn(call sinty.AgentCall) void { answerWith(call, episodesText(call)) })
+    host.AddIntent("podcasts_subscribe", "Subscribe to a podcast by its feed address.",
+        "{\"type\":\"object\",\"properties\":{\"feed\":{\"type\":\"string\"}},\"required\":[\"feed\"]}",
+        .Undoable, fn(call sinty.AgentCall) void capture(host) { subscribeTo(host, call) })
+    host.AddIntent("podcasts_unsubscribe", "Unsubscribe from a podcast; its listening progress and downloads are forgotten.",
+        "{\"type\":\"object\",\"properties\":{\"show\":{\"type\":\"string\"}},\"required\":[\"show\"]}",
+        .Irreversible, fn(call sinty.AgentCall) void { answerWith(call, unsubscribeFrom(call)) })
+    host.AddIntent("podcasts_refresh", "Look for new episodes of every subscribed show.",
+        emptySchema(), .Read, fn(call sinty.AgentCall) void capture(host) { refreshShows(host, call) })
+    host.AddIntent("podcasts_play", "Play an episode by id, the newest episode of a show, or (with neither) the next in the queue or the one in progress, resuming where it stopped.",
+        "{\"type\":\"object\",\"properties\":{\"episode\":{\"type\":\"string\"},\"show\":{\"type\":\"string\"}}}",
+        .Undoable, fn(call sinty.AgentCall) void capture(host) { play(host, call) })
+    host.AddIntent("podcasts_now_playing", "What is playing, where in the episode, the speed and the queue length.",
+        emptySchema(), .Read, fn(call sinty.AgentCall) void { sinty.ReplyIntent(call, nowText()) })
+    host.AddIntent("podcasts_control", "Pause, resume or stop, skip seconds forward or back (negative), jump to a second, or set the speed.",
+        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"stop\"]},\"skip_seconds\":{\"type\":\"integer\"},\"seek_seconds\":{\"type\":\"integer\"},\"speed\":{\"type\":\"number\"}}}",
+        .Undoable, fn(call sinty.AgentCall) void { answerWith(call, control(call)) })
+    host.AddIntent("podcasts_queue", "Add an episode to the end of the queue, or next with next true, or take it out with remove true.",
+        "{\"type\":\"object\",\"properties\":{\"episode\":{\"type\":\"string\"},\"next\":{\"type\":\"boolean\"},\"remove\":{\"type\":\"boolean\"}},\"required\":[\"episode\"]}",
+        .Undoable, fn(call sinty.AgentCall) void { answerWith(call, queueEpisode(call)) })
+    host.AddIntent("podcasts_mark_played", "Mark an episode as played, or unplayed with played false.",
+        "{\"type\":\"object\",\"properties\":{\"episode\":{\"type\":\"string\"},\"played\":{\"type\":\"boolean\"}},\"required\":[\"episode\"]}",
+        .Undoable, fn(call sinty.AgentCall) void { answerWith(call, markPlayed(call)) })
+    host.AddIntent("podcasts_download", "Download an episode to listen without a connection.", episodeSchema(),
+        .Undoable, fn(call sinty.AgentCall) void capture(host) { download(host, call) })
+    host.AddIntent("podcasts_delete_download", "Delete the downloaded file of an episode; it can still be streamed.", episodeSchema(),
+        .Undoable, fn(call sinty.AgentCall) void { answerWith(call, deleteDownload(call)) })
+}

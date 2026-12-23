@@ -1,0 +1,680 @@
+package podcasts
+
+import reals
+import sinty.collections as col
+import sinty.media as media
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.text
+import texts
+
+fn fixtureBytes(name String) own bytes.Bytes {
+    const data = gio.FileGetContents("tests/fixtures/" + name) else { return bytes.FromText("") }
+    data
+}
+
+fn fixture(name String) String {
+    const found = fixtureBytes(name).Text() else { return "" }
+    text.Copy(found)
+}
+
+fn parsedFeed(name String, url String) Show {
+    const show = ParseFeed(fixture(name), url) else {
+        expect(false)
+        return NewShow()
+    }
+    show
+}
+
+fn orbit() Show { parsedFeed("rss.xml", "https://example.org/orbit/feed.xml") }
+
+fn episodeAt(show Show, at i32) Episode { col.At<Episode>(show.Episodes, at) }
+
+fn chapterOf(list col.Vec<Chapter>, at i32) Chapter { col.At<Chapter>(list, at) }
+
+fn utc(year i32, month i32, day i32, hour i32, minute i32, second f64) i64 {
+    const moment = gio.NewDateTimeUtc(year, month, day, hour, minute, second) else { return -1 }
+    moment.ToUnix()
+}
+
+fn folder(name String) String {
+    const path = gio.BuildFilename(gio.GetTmpDir(), name + "-" + gio.UuidStringRandom())
+    discard gio.MkdirWithParents(path, 448)
+    path
+}
+
+fn has(path String) bool { gio.FileTest(path, gio.FileTestExists()) }
+
+fn near(value f64, wanted f64) bool { reals.Abs(value - wanted) < 0.001 }
+
+test "an RSS feed" {
+    const show = orbit()
+    expect(show.Title == "The Orbit & Beyond")
+    expect(show.Author == "Space Club")
+    expect(show.Link == "https://example.org/orbit")
+    expect(show.ImageUrl == "https://example.org/orbit/cover.jpg")
+    expect(show.Description == "Weekly talk about space.\n\nSecond paragraph.")
+    expect(show.Episodes.Len() == 2)
+    const second = episodeAt(show, 0)
+    const first = episodeAt(show, 1)
+    expect(second.Guid == "orbit-2" && first.Guid == "orbit-1")
+    expect(first.Title == "Episode 1: Launch")
+    expect(first.AudioUrl == "https://example.org/orbit/1.mp3")
+    expect(first.Mime == "audio/mpeg" && first.Size == 12345678)
+    expect(first.Duration == 3723)
+    expect(first.Published == utc(2024, 1, 1, 8, 0, 0.0))
+    expect(first.ShowUrl == "https://example.org/orbit/feed.xml")
+    expect(first.Description == "We talk about rockets & fuel.\n\n• One\n• Two\n\nCafé é A\nLine two")
+    expect(!text.Contains(first.Description, "alert"))
+    expect(second.Duration == 754)
+    expect(second.Published == utc(2024, 1, 9, 8, 30, 0.0))
+    expect(second.ImageUrl == "https://example.org/orbit/2.jpg")
+    expect(second.Description == "Plain escaped text")
+}
+
+test "an Atom feed" {
+    const show = parsedFeed("atom.xml", "https://example.com/feed.atom")
+    expect(show.Title == "Atomic Talk")
+    expect(show.Author == "Ada")
+    expect(show.Description == "Short conversations.")
+    expect(show.Link == "https://example.com/")
+    expect(show.ImageUrl == "https://example.com/logo.png")
+    expect(show.Episodes.Len() == 2)
+    const second = episodeAt(show, 0)
+    const first = episodeAt(show, 1)
+    expect(first.Title == "First & Best")
+    expect(first.Guid == "urn:uuid:1")
+    expect(first.AudioUrl == "https://example.com/1.ogg" && first.Mime == "audio/ogg" && first.Size == 2048)
+    expect(first.Link == "https://example.com/1")
+    expect(first.Published == utc(2023, 5, 6, 7, 8, 9.0))
+    expect(first.Duration == 725)
+    expect(first.Description == "Hello world")
+    expect(second.Published == utc(2023, 6, 1, 10, 0, 0.0))
+    expect(second.Description == "Just text.")
+}
+
+fn refusal(source String) i32 {
+    match ParseFeed(source, "https://x.org/") {
+        Ok(_): 0
+        Err(problem): if IsNotAFeed(problem) { 2 } else { 1 }
+    }
+}
+
+fn isText(found Option<String>, wanted String) bool {
+    match found {
+        Some(value): value == wanted
+        None: false
+    }
+}
+
+test "a page that is not a feed" {
+    expect(refusal("<html><head><link rel=\"alternate\" type=\"application/rss+xml\" href=\"/feed.xml\"></head><body>Hi</body></html>") == 2)
+    expect(refusal("") == 1)
+    const page = "<html><link rel=\"stylesheet\" href=\"a.css\"><link type=\"application/rss+xml\" rel=\"alternate\" href=\"/feed?a=1&amp;b=2\"></html>"
+    expect(isText(FindAlternate(page), "/feed?a=1&b=2"))
+    expect(FindAlternate("<html></html>").IsNone())
+}
+
+test "a feed in another encoding" {
+    const opened = bytes.NewBuilder(4096) else {
+        expect(false)
+        return
+    }
+    var builder = opened
+    const head = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><rss><channel><title>Caff"
+    builder.Write(bytes.FromText(head)) else {
+        expect(false)
+        return
+    }
+    builder.WriteByte(232) else {
+        expect(false)
+        return
+    }
+    builder.Write(bytes.FromText("</title></channel></rss>")) else {
+        expect(false)
+        return
+    }
+    const data = builder.Finish() else {
+        expect(false)
+        return
+    }
+    const show = ParseFeedBytes(data, "https://x.org/") else {
+        expect(false)
+        return
+    }
+    expect(show.Title == "Caffè")
+}
+
+test "dates" {
+    expect(ParseRfc822("Wed, 02 Oct 2002 13:00:00 GMT") == utc(2002, 10, 2, 13, 0, 0.0))
+    expect(ParseRfc822("Wed, 02 Oct 2002 15:00:00 +0200") == utc(2002, 10, 2, 13, 0, 0.0))
+    expect(ParseRfc822("02 Oct 2002 08:00:00 EST") == utc(2002, 10, 2, 13, 0, 0.0))
+    expect(ParseRfc822("Sat, 5 June 2021 09:15 -05:30") == utc(2021, 6, 5, 14, 45, 0.0))
+    expect(ParseRfc822("2021-06-05T09:15:00Z") == utc(2021, 6, 5, 9, 15, 0.0))
+    expect(ParseRfc822("nonsense") == 0)
+    expect(ParseIso8601("2020-02-29") == utc(2020, 2, 29, 0, 0, 0.0))
+    expect(ParseIso8601("2020-02-29T10:00:00-01:00") == utc(2020, 2, 29, 11, 0, 0.0))
+    expect(ParseIso8601("") == 0)
+}
+
+test "lengths in a feed" {
+    expect(ParseDuration("1:02:03") == 3723)
+    expect(ParseDuration("12:05") == 725)
+    expect(ParseDuration("3600") == 3600)
+    expect(ParseDuration("90.7") == 90)
+    expect(ParseDuration(" 00:45 ") == 45)
+    expect(ParseDuration("") == 0)
+    expect(ParseDuration("abc") == 0)
+    expect(ParseDuration("1:2:3:4") == 0)
+}
+
+test "HTML turned into text" {
+    expect(PlainText("") == "")
+    expect(PlainText("Plain\ntext  with   spaces") == "Plain\ntext with spaces")
+    expect(PlainText("<p>One</p><p>Two<br>Three</p>") == "One\n\nTwo\nThree")
+    const source = "<style>p{}</style><!-- hidden --><div>A &lt;tag&gt; &quot;q&quot; &#39;s&#39;</div>"
+    expect(PlainText(source) == "A <tag> \"q\" 's'")
+    expect(PlainText("Tom &amp; Jerry&nbsp;&nbsp;show") == "Tom & Jerry show")
+    expect(DecodeEntities("&unknown; &#xZZ; & alone") == "&unknown; &#xZZ; & alone")
+    expect(DecodeEntities("&#128512;") == texts.FromCode(128512))
+}
+
+test "subscription lists" {
+    const first = ParseOpml(fixture("subscriptions.opml")) else {
+        expect(false)
+        return
+    }
+    var list = first
+    expect(list.Len() == 2)
+    const orbitLine = col.At<Outline>(list, 0)
+    expect(orbitLine.Title == "The Orbit & Beyond" && orbitLine.FeedUrl == "https://example.org/orbit/feed.xml")
+    expect(orbitLine.Link == "https://example.org/orbit")
+    const atomLine = col.At<Outline>(list, 1)
+    expect(atomLine.Title == "Atomic Talk" && atomLine.FeedUrl == "https://example.com/feed.atom")
+    list.Push(Outline { Title = "Quotes \"<&>\"\nnewline" FeedUrl = "https://e.org/f?a=1&b=2" Link = "" })
+    const moment = gio.NewDateTimeUtc(2024, 1, 2, 3, 4, 5.0) else {
+        expect(false)
+        return
+    }
+    const written = WriteOpmlAt(list, "Podcasts", moment)
+    expect(text.Contains(written, "<dateCreated>Tue, 02 Jan 2024 03:04:05 GMT</dateCreated>"))
+    const again = ParseOpml(written) else {
+        expect(false)
+        return
+    }
+    expect(again.Len() == 3)
+    var at = 0
+    while at < 3 {
+        const before = col.At<Outline>(list, at)
+        const after = col.At<Outline>(again, at)
+        expect(after.Title == before.Title && after.FeedUrl == before.FeedUrl && after.Link == before.Link)
+        at += 1
+    }
+    expect(badOutlines(ParseOpml("<rss/>")))
+}
+
+test "answers of the search service" {
+    const list = ParseSearch(fixture("itunes.json")) else {
+        expect(false)
+        return
+    }
+    expect(list.Len() == 2)
+    const first = col.At<SearchResult>(list, 0)
+    expect(first.Title == "Science Hour" && first.Author == "Radio Lab")
+    expect(first.FeedUrl == "https://feeds.example.com/science")
+    expect(first.Artwork == "https://img.example.com/600.jpg")
+    expect(first.Genre == "Science" && first.Episodes == 250)
+    const second = col.At<SearchResult>(list, 1)
+    expect(second.Title == "Only Track Name" && second.Artwork == "https://img.example.com/o100.jpg")
+    const url = SearchAddress(" rock & roll ", "IT")
+    expect(text.StartsWith(url, "https://itunes.apple.com/search?"))
+    expect(text.Contains(url, "term=rock%20%26%20roll"))
+    expect(text.EndsWith(url, "&country=it"))
+    expect(!text.Contains(SearchAddress("x", ""), "country"))
+}
+
+fn localStamp(year i32, month i32, day i32, hour i32) i64 {
+    const moment = gio.NewDateTimeLocal(year, month, day, hour, 0, 0.0) else { return -1 }
+    moment.ToUnix()
+}
+
+test "times, lengths and dates as text" {
+    discard gio.Setenv("TZ", "UTC", true)
+    expect(Clock(0) == "0:00" && Clock(65) == "1:05" && Clock(725) == "12:05")
+    expect(Clock(3723) == "1:02:03" && Clock(-5) == "0:00")
+    expect(LengthText(0) == "" && LengthText(20) == "Under a minute" && LengthText(2700) == "45 min")
+    expect(LengthText(3600) == "1 hr" && LengthText(3723) == "1 hr 2 min")
+    expect(RemainingText(600) == "10 min left")
+    expect(SpeedText(1.0) == "1x" && SpeedText(1.25) == "1.25x" && SpeedText(1.5) == "1.5x")
+    const now = gio.NewDateTimeLocal(2024, 3, 15, 12, 0, 0.0) else {
+        expect(false)
+        return
+    }
+    expect(DateTextAt(localStamp(2024, 3, 15, 8), now) == "Today")
+    expect(DateTextAt(localStamp(2024, 3, 14, 23), now) == "Yesterday")
+    expect(DateTextAt(localStamp(2024, 3, 12, 9), now) == "Tuesday")
+    expect(DateTextAt(localStamp(2024, 1, 2, 9), now) == "2 January")
+    expect(DateTextAt(localStamp(2023, 1, 2, 9), now) == "2 January 2023")
+    expect(DateTextAt(0, now) == "")
+}
+
+test "addresses a person types" {
+    expect(LooksLikeUrl("example.com/feed") && LooksLikeUrl("https://a.b/c"))
+    expect(!LooksLikeUrl("science news") && !LooksLikeUrl("radiolab"))
+    expect(NormalizeUrl("feed://x.org/rss") == "https://x.org/rss")
+    expect(NormalizeUrl("x.org/rss") == "https://x.org/rss")
+    expect(NormalizeUrl(" http://x.org ") == "http://x.org")
+}
+
+fn heardIn(library Library, show String, key String) Episode {
+    const episode = library.FindEpisode(EpisodeId { Show = text.Copy(show) Key = text.Copy(key) }) else {
+        expect(false)
+        return NewEpisode()
+    }
+    episode
+}
+
+test "the library keeps what was heard" {
+    const place = folder("podcasts-test")
+    const path = gio.BuildFilename(place, "library.json")
+    var library = OpenLibrary(path)
+    expect(library.Shows.Len() == 0)
+    const show = orbit()
+    library.AddShow(show.Clone())
+    const first = EpisodeId { Show = text.Copy(show.FeedUrl) Key = "orbit-1" }
+    const second = EpisodeId { Show = text.Copy(show.FeedUrl) Key = "orbit-2" }
+    expect(library.SetPosition(first, 120))
+    const audio = gio.BuildFilename(place, "1.mp3")
+    expect(writeFile(audio, "x") == "")
+    expect(library.EditEpisode(first, fn(&episode Episode) void capture(audio) { episode.DownloadPath = text.Copy(audio) }))
+    expect(library.SetPlayed(second, true))
+    library.LastRefresh = 42
+    expect(library.Save())
+
+    var back = OpenLibrary(path)
+    expect(back.Shows.Len() == 1 && back.LastRefresh == 42)
+    const kept = col.At<Show>(back.Shows, 0)
+    expect(kept.Title == "The Orbit & Beyond" && kept.ImageUrl == show.ImageUrl && kept.Description == show.Description)
+    expect(kept.Episodes.Len() == 2)
+    const heard = heardIn(back, kept.FeedUrl, "orbit-1")
+    const original = heardIn(library, kept.FeedUrl, "orbit-1")
+    expect(heard.Position == 120 && !heard.Played && heard.IsDownloaded() && heard.InProgress())
+    expect(heard.Description == original.Description && heard.Duration == 3723 && heard.Published == original.Published)
+    expect(heardIn(back, kept.FeedUrl, "orbit-2").Played)
+    expect(back.InProgress().Len() == 1 && back.Downloaded().Len() == 1)
+    expect(col.At<Episode>(back.Latest(100), 0).Guid == "orbit-2")
+    expect(back.Latest(1).Len() == 1)
+
+    const changed = ParseFeed(texts.Replace(fixture("rss.xml"), "orbit-2", "orbit-3"), kept.FeedUrl) else {
+        expect(false)
+        return
+    }
+    expect(back.MergeShow($changed) == 1)
+    expect(col.At<Show>(back.Shows, 0).Episodes.Len() == 2)
+    expect(!back.HasEpisode(second))
+    expect(heardIn(back, kept.FeedUrl, "orbit-1").Position == 120)
+    expect(!heardIn(back, kept.FeedUrl, "orbit-3").Played)
+
+    back.RemoveShow(kept.FeedUrl)
+    expect(!has(audio))
+    expect(OpenLibrary(path).Shows.Len() == 0)
+    discard gio.Unlink(path)
+    discard gio.Rmdir(place)
+}
+
+test "times of simple chapters" {
+    expect(ParseTime("00:00:00.000") == 0.0)
+    expect(ParseTime("00:01:30.500") == 90.5)
+    expect(ParseTime("1:02:03") == 3723.0)
+    expect(ParseTime("12:00") == 720.0)
+    expect(ParseTime("45.25") == 45.25)
+    expect(ParseTime("") < 0.0 && ParseTime("bogus") < 0.0 && ParseTime("1:75:00") < 0.0)
+    expect(ParseTime("1:2:3:4") < 0.0 && ParseTime("-5") < 0.0 && ParseTime("1.2.3") < 0.0)
+}
+
+test "a chapters file" {
+    const list = ParseChapters(fixture("chapters.json")) else {
+        expect(false)
+        return
+    }
+    expect(list.Len() == 4)
+    const first = chapterOf(list, 0)
+    expect(first.Title == "Welcome" && first.Start == 0.0 && first.End == 95.5)
+    const second = chapterOf(list, 1)
+    expect(second.Title == "News & Notes" && second.Url == "https://example.org/news")
+    expect(second.Image == "https://example.org/news.jpg" && second.End == 300.0)
+    const third = chapterOf(list, 2)
+    expect(third.Title == "Interview" && third.Start == 300.0 && third.End == 400.0)
+    const last = chapterOf(list, 3)
+    expect(last.Title == "Wrap Up" && last.Start == 720.0 && last.End == -1.0)
+    expect(ChapterAt(list, 0.0) == 0 && ChapterAt(list, 95.4) == 0 && ChapterAt(list, 95.5) == 1)
+    expect(ChapterAt(list, 500.0) == 2 && ChapterAt(list, 10000.0) == 3)
+    expect(ChapterAt(col.NewVec<Chapter>(), 5.0) == -1)
+    expect(badChapters(ParseChapters("{\"chapters\": 5}")))
+    expect(badChapters(ParseChapters("not json")))
+    const untitled = ParseChapters("{\"chapters\": [{\"startTime\": 10}, {\"startTime\": 20, \"title\": \"B\"}]}") else {
+        expect(false)
+        return
+    }
+    expect(untitled.Len() == 2 && chapterOf(untitled, 0).Title == "Chapter 1")
+}
+
+test "chapters in a feed" {
+    const show = parsedFeed("chapters-feed.xml", "https://example.org/chapters.xml")
+    expect(show.Episodes.Len() == 3)
+    const unsafeLink = episodeAt(show, 0)
+    const podlove = episodeAt(show, 1)
+    const linked = episodeAt(show, 2)
+    expect(linked.ChaptersUrl == "https://example.org/c1.json" && linked.Chapters.Len() == 0)
+    expect(unsafeLink.ChaptersUrl == "")
+    expect(podlove.Chapters.Len() == 3)
+    expect(chapterOf(podlove.Chapters, 0).Title == "Intro" && chapterOf(podlove.Chapters, 0).End == 90.5)
+    const topic = chapterOf(podlove.Chapters, 1)
+    expect(topic.Title == "Topic & Guests" && topic.Start == 90.5 && topic.Url == "https://example.org/topic")
+    expect(chapterOf(podlove.Chapters, 2).Title == "Late" && chapterOf(podlove.Chapters, 2).Start == 3723.0)
+
+    const copy = EpisodeFromText(podlove.ToJson()) else {
+        expect(false)
+        return
+    }
+    expect(copy.Chapters.Len() == 3 && chapterOf(copy.Chapters, 1).Title == "Topic & Guests")
+    expect(chapterOf(copy.Chapters, 1).Start == 90.5)
+    const other = EpisodeFromText(linked.ToJson()) else {
+        expect(false)
+        return
+    }
+    expect(other.ChaptersUrl == "https://example.org/c1.json" && !other.ChaptersFetched)
+
+    var target = NewShow()
+    target.FeedUrl = text.Copy(show.FeedUrl)
+    var old = NewEpisode()
+    old.Guid = "c-1"
+    old.AudioUrl = "https://example.org/c1.mp3"
+    old.ChaptersUrl = "https://example.org/old.json"
+    old.ChaptersFetched = true
+    old.Position = 7
+    old.Chapters.Push(NewChapter())
+    target.Episodes.Push($old)
+    discard MergeInto(&target, show.Clone())
+    const merged = episodeAt(target, 2)
+    expect(merged.Position == 7)
+    expect(merged.ChaptersUrl == "https://example.org/c1.json" && !merged.ChaptersFetched && merged.Chapters.Len() == 0)
+}
+
+fn rawBytes(values String) own bytes.Bytes {
+    const opened = bytes.NewBuilder(4096) else { return bytes.FromText("") }
+    var builder = opened
+    const list = texts.Split(values, 32)
+    var at = 0
+    while at < list.Len() {
+        builder.WriteByte(numberIn(list.At(at), 10)) else { return bytes.FromText("") }
+        at += 1
+    }
+    const made = builder.Finish() else { return bytes.FromText("") }
+    made
+}
+
+test "chapters in the tag of an audio file" {
+    const newer = ParseId3(fixtureBytes("chapters-v24.id3"))
+    expect(newer.Len() == 3)
+    expect(chapterOf(newer, 0).Title == "Opening" && chapterOf(newer, 0).Start == 0.0 && chapterOf(newer, 0).End == 60.0)
+    expect(chapterOf(newer, 1).Title == "Über Guests" && chapterOf(newer, 1).Start == 60.0 && chapterOf(newer, 1).End == 125.0)
+    expect(chapterOf(newer, 2).Title == "Caffè Talk" && chapterOf(newer, 2).Start == 125.0 && chapterOf(newer, 2).End == -1.0)
+    const older = ParseId3(fixtureBytes("chapters-v23.id3"))
+    expect(older.Len() == 2)
+    expect(chapterOf(older, 0).Title == "First" && chapterOf(older, 1).Title == "Second")
+    expect(chapterOf(older, 1).Start == 30.0 && chapterOf(older, 1).End == 90.0)
+    expect(ParseId3(bytes.FromText("ID3")).Len() == 0)
+    expect(ParseId3(rawBytes("73 68 51 2 0 0 0 0 0 10 0 0 0 0 0 0 0 0 0 0")).Len() == 0)
+    expect(ParseId3(rawBytes("73 68 51 3 0 0 0 0 0 20 67 72 65 80 127 255 255 248 0 0 120 0 0 0 0 0 0 0 0 0")).Len() == 0)
+    const cut = fixtureBytes("chapters-v24.id3").Slice(0, 60) else { bytes.FromText("") }
+    expect(ParseId3(cut).Len() <= 1)
+    const saved = ReadId3File("tests/fixtures/chapters-v24.id3") else {
+        expect(false)
+        return
+    }
+    expect(saved.Len() == 3 && chapterOf(saved, 2).Title == "Caffè Talk")
+    const none = ReadId3File("tests/fixtures/rss.xml") else {
+        expect(false)
+        return
+    }
+    expect(none.Len() == 0)
+    expect(badChapters(ReadId3File("tests/fixtures/missing")))
+}
+
+fn sampleEpisode(show String, guid String) Episode {
+    var episode = NewEpisode()
+    episode.ShowUrl = text.Copy(show)
+    episode.Guid = text.Copy(guid)
+    episode.AudioUrl = "https://example.org/" + guid + ".mp3"
+    episode
+}
+
+fn keyAt(queue PlayQueue, at i32) String {
+    const id = col.At<EpisodeId>(queue.Items, at)
+    text.Copy(id.Key)
+}
+
+test "the queue" {
+    const place = folder("podcasts-queue")
+    const path = gio.BuildFilename(place, "queue.json")
+    var queue = OpenQueue(path)
+    const a = sampleEpisode("s1", "a").Id()
+    const b = sampleEpisode("s1", "b").Id()
+    const c = sampleEpisode("s2", "c").Id()
+    const d = sampleEpisode("s2", "d").Id()
+    expect(queue.Add(a) && queue.Add(b) && queue.Add(c))
+    expect(!queue.Add(a))
+    expect(queue.Items.Len() == 3)
+    expect(queue.AddNext(d))
+    expect(keyAt(queue, 0) == "d" && queue.Items.Len() == 4)
+    expect(queue.AddNext(c))
+    expect(keyAt(queue, 0) == "c" && keyAt(queue, 1) == "d" && queue.Items.Len() == 4)
+    expect(queue.Move(0, 3))
+    expect(keyAt(queue, 3) == "c" && keyAt(queue, 0) == "d")
+    expect(!queue.Move(2, 2) && !queue.Move(9, 0))
+    expect(queue.Move(3, -5) && keyAt(queue, 0) == "c")
+    expect(queue.Remove(b) && !queue.Remove(b))
+    expect(queue.IndexOf(a) == 2)
+    var again = OpenQueue(path)
+    expect(again.Items.Len() == 3 && keyAt(again, 0) == "c" && keyAt(again, 1) == "d" && keyAt(again, 2) == "a")
+    const first = again.Pop() else {
+        expect(false)
+        return
+    }
+    expect(first.Show == "s2" && first.Key == "c" && again.Items.Len() == 2)
+    expect(OpenQueue(path).Items.Len() == 2)
+
+    var library = OpenLibrary(gio.BuildFilename(place, "library.json"))
+    var show = NewShow()
+    show.FeedUrl = "s2"
+    show.Title = "Two"
+    show.Episodes.Push(sampleEpisode("s2", "d"))
+    library.Shows.Push($show)
+    expect(again.Resolve(library).Len() == 1)
+    expect(again.Prune(library) && again.Items.Len() == 1 && keyAt(again, 0) == "d")
+    expect(!again.Prune(library))
+    expect(again.Clear())
+    expect(OpenQueue(path).Items.Len() == 0 && again.Pop().IsNone())
+
+    const mixed = "{\"queue\": [{\"show\": \"x\", \"episode\": \"1\"}, {\"show\": \"x\", \"episode\": \"1\"}, {\"show\": \"\", \"episode\": \"2\"}, 7, {\"show\": \"y\", \"episode\": \"3\"}]}"
+    expect(writeFile(path, mixed) == "")
+    const parsed = OpenQueue(path)
+    expect(parsed.Items.Len() == 2 && col.At<EpisodeId>(parsed.Items, 1).Show == "y")
+    expect(writeFile(path, "[broken") == "")
+    const broken = OpenQueue(path)
+    expect(broken.Items.Len() == 0 && broken.Error != "")
+    discard gio.Unlink(path)
+    discard gio.Rmdir(place)
+}
+
+fn reread(source String) Show {
+    const show = ShowFromText(source) else {
+        expect(false)
+        return NewShow()
+    }
+    show
+}
+
+test "settings of a show" {
+    var show = NewShow()
+    show.FeedUrl = "https://example.org/f.xml"
+    show.Speed = 1.5
+    show.TrimSilence = 1
+    show.VoiceBoost = 0
+    const copy = reread(show.ToJson())
+    expect(copy.Speed == 1.5 && copy.TrimSilence == 1 && copy.VoiceBoost == 0)
+    const plain = reread(NewShow().ToJson())
+    expect(plain.Speed == 0.0 && plain.TrimSilence == -1 && plain.VoiceBoost == -1)
+    const clamped = reread("{\"url\": \"x\", \"speed\": 9.0, \"trim_silence\": 7}")
+    expect(clamped.Speed == 0.0 && clamped.TrimSilence == 1)
+}
+
+test "the sleep timer" {
+    var timer = NewSleepTimer()
+    const second i64 = 1000000
+    const start i64 = 500 * second
+    timer.StartMinutes(30, start)
+    expect(timer.Remaining(start, -1.0) == 1800)
+    expect(!timer.Update(start + 1740 * second, -1.0))
+    expect(near(timer.Level, 1.0))
+    expect(!timer.Update(start + 1790 * second, -1.0))
+    expect(near(timer.Level, 1.0 / 3.0))
+    expect(timer.Update(start + 1800 * second, -1.0))
+    expect(!timer.Active())
+    timer.Settle()
+    expect(timer.Level == 1.0)
+
+    expect(timer.StartTrack(.EndOfChapter))
+    expect(SleepModeNumber(timer.Mode) == 3 && timer.Remaining(0, 100.0) == 100)
+    expect(!timer.Update(0, 100.0))
+    expect(!timer.Update(0, 15.0) && near(timer.Level, 0.5))
+    expect(!timer.Update(0, -1.0) && timer.Level == 1.0 && timer.Remaining(0, -1.0) == -1)
+    expect(timer.Update(0, 0.1) && !timer.Active())
+
+    expect(timer.StartTrack(.EndOfEpisode))
+    expect(!timer.Update(0, 0.0) && timer.Active() && timer.Level == 0.0)
+    expect(timer.Finish() && !timer.Active())
+    timer.Settle()
+    expect(timer.Level == 1.0)
+    expect(!timer.StartTrack(.Minutes) && !timer.Active())
+    timer.StartMinutes(10, SleepNow())
+    expect(timer.Cancel() && !timer.Finish())
+}
+
+test "the plan of the sound effects" {
+    const plain = EffectsPlan(false, false, true)
+    expect(plain.Len() == 2 && plain.At(1) == "scaletempo")
+    const trim = EffectsPlan(true, false, true)
+    expect(trim.At(0) == "audioconvert" && trim.At(1) == "capsfilter" && trim.At(2) == "removesilence")
+    expect(trim.At(trim.Len() - 1) == "scaletempo")
+    expect(EffectsPlan(true, false, false).At(0) == "level")
+    const both = EffectsPlan(true, true, true)
+    expect(both.Len() == 9)
+    expect(both.At(4) == "equalizer-nbands" && both.At(5) == "audiodynamic" && both.At(6) == "volume")
+}
+
+test "the sound effects as elements" {
+    const made = BuildEffects(true, true) else problem {
+        expect(problem == "")
+        return
+    }
+    expect(!made.LevelFallback)
+    const trim = made.Bin.Find("trim") else {
+        expect(false)
+        return
+    }
+    expect(trim.Flag("remove") && trim.Flag("squash") && trim.Whole("threshold", 0) == TrimThresholdDb())
+    const equalizer = made.Bin.Find("voice-eq") else {
+        expect(false)
+        return
+    }
+    expect(equalizer.Whole("num-bands", 0) == 4)
+    expect(made.Bin.Find("voice-compressor").IsSome() && made.Bin.Find("voice-gain").IsSome())
+    expect(madeEffects(BuildEffects(false, false)))
+}
+
+/// Plays a tone, a silence and a tone through the effects and gives the length of what is left.
+fn runThrough(trim bool) i64 {
+    const caps = "audio/x-raw,format=S16LE,rate=44100,channels=1"
+    const tone = "audiotestsrc wave=0 num-buffers=40 samplesperbuffer=2205 volume=0.5 ! " + caps + " ! joined. "
+    const silence = "audiotestsrc wave=4 num-buffers=60 samplesperbuffer=2205 volume=0.5 ! " + caps + " ! joined. "
+    const effects = EffectsDescription(EffectsPlan(trim, false, true))
+    const line = "concat name=joined ! " + effects + " ! appsink name=out sync=false " + tone + silence + tone
+    const graph = media.ParsePipeline(line) else problem {
+        expect(problem == "")
+        return -1
+    }
+    const out = graph.Find("out") else { return -1 }
+    discard graph.SetState(.Playing)
+    var total i64 = 0
+    while true {
+        const sample = out.Pull(20 * media.MediaSecond()) else { break }
+        const length = i64.From(sample.Duration()) else { 0 }
+        total += length
+    }
+    expect(out.Ended())
+    discard graph.SetState(.Null)
+    total
+}
+
+test "pauses are cut out of the sound" {
+    const millisecond i64 = 1000000
+    const plain = runThrough(false)
+    const trimmed = runThrough(true)
+    expect(plain > 6900 * millisecond && plain < 7100 * millisecond)
+    expect(trimmed < 4600 * millisecond)
+    expect(trimmed > 3500 * millisecond)
+}
+
+test "pauses are jumped over" {
+    const millisecond i64 = 1000000
+    var skipper = NewSilenceSkipper()
+    expect(skipper.Feed(-10.0, 0) == -1)
+    expect(skipper.Feed(-60.0, 1000 * millisecond) == -1)
+    expect(skipper.Feed(-60.0, 1300 * millisecond) == -1)
+    expect(skipper.Feed(-60.0, 1700 * millisecond) == 2200 * millisecond)
+    expect(skipper.Feed(-60.0, 2200 * millisecond) == -1)
+    expect(skipper.Feed(-20.0, 2300 * millisecond) == -1)
+    expect(skipper.Feed(-60.0, 2400 * millisecond) == -1)
+    expect(skipper.Feed(-60.0, 2000 * millisecond) == -1)
+}
+
+test "where downloads are saved" {
+    expect(DownloadExtension("https://a.b/c/show.MP3?x=1.y", "") == "mp3")
+    expect(DownloadExtension("https://a.b/c/show.opus", "audio/mpeg") == "opus")
+    expect(DownloadExtension("https://a.b/c/show", "audio/ogg") == "ogg")
+    expect(DownloadExtension("https://a.b/c/show.verylong", "audio/mp4") == "m4a")
+    expect(DownloadExtension("https://a.b/.mp3", "video/mp4") == "mp4")
+    const stop = concurrent.NewCancellationSource()
+    expect(notSaved(DownloadFile("file:///etc/passwd", folder("podcasts-none"), 0, stop.Token(), fn(share f64) void { discard share })))
+}
+
+fn badOutlines(result Result<col.Vec<Outline>, FeedError>) bool {
+    match result {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+fn badChapters(result Result<col.Vec<Chapter>, String>) bool {
+    match result {
+        Ok(_): false
+        Err(_): true
+    }
+}
+
+fn madeEffects(result Result<EffectsBin, String>) bool {
+    match result {
+        Ok(_): true
+        Err(_): false
+    }
+}
+
+fn notSaved(result Result<void, NetError>) bool {
+    match result {
+        Ok: false
+        Err(_): true
+    }
+}

@@ -1,0 +1,210 @@
+package podcasts
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit.gio as gio
+import std.bytes
+import std.concurrent
+import std.format
+import std.text
+import texts
+
+/// Why something from the web did not arrive.
+enum NetError {
+    Cancelled
+    NotFound(String)
+    Refused(String)
+    /// What came cannot be read, and asking again would not help.
+    Unreadable(String)
+    Failed(String)
+}
+
+/// The words shown for a problem; a request given up has none.
+fn NetErrorText(problem NetError) String {
+    match problem {
+        Cancelled: ""
+        NotFound(reason): text.Copy(reason)
+        Refused(reason): text.Copy(reason)
+        Unreadable(reason): text.Copy(reason)
+        Failed(reason): text.Copy(reason)
+    }
+}
+
+fn WasCancelled(problem NetError) bool {
+    match problem {
+        Cancelled: true
+        _: false
+    }
+}
+
+fn WasUnreadable(problem NetError) bool {
+    match problem {
+        Unreadable(_): true
+        _: false
+    }
+}
+
+/// How the app names itself to servers.
+fn UserAgent() String { "SingularityPodcasts/0.1 (+https://github.com/singularityos-lab)" }
+
+/// Turns what a person typed into the address of a feed.
+fn NormalizeUrl(raw String) String {
+    const value = texts.Trim(raw)
+    const halves = texts.Cut(value, "://")
+    if !halves.Found return "https://" + value
+    if halves.Before == "feed" || halves.Before == "itpc" || halves.Before == "pcast" return "https://" + halves.After
+    value
+}
+
+/// Tells an address from words to search for.
+fn LooksLikeUrl(raw String) bool {
+    const value = texts.Trim(raw)
+    if value == "" || text.Contains(value, " ") return false
+    if text.Contains(value, "://") return true
+    const dot = text.Find(value, ".") else { return false }
+    dot > 0 && dot + 2 < text.ByteLen(value)
+}
+
+fn isWebAddress(url String) bool {
+    const scheme = gio.UriPeekScheme(url) else { return false }
+    scheme == "http" || scheme == "https"
+}
+
+fn friendly(reason String) String {
+    if !sinty.NetworkAvailable() return tr("Offline.")
+    if text.StartsWith(reason, "Error resolving") {
+        return tr("Server not found. Check the address and your connection.")
+    }
+    if text.Contains(reason, "timed out") || text.Contains(reason, "in time") return tr("The server timed out.")
+    if text.StartsWith(reason, "Could not connect") return tr("Couldn't reach the server.")
+    if text.Contains(reason, "TLS") return tr("The secure connection to the server failed.")
+    text.Copy(reason)
+}
+
+fn statusProblem(status i32) Option<NetError> {
+    if status >= 200 && status < 300 return .None
+    const code = format.I32(status)
+    if status == 404 || status == 410 return .Some(.NotFound(i18n.Fill1(tr("Nothing at this address (HTTP %u)."), code)))
+    if status == 401 || status == 403 return .Some(.Refused(i18n.Fill1(tr("The server refused access (HTTP %u)."), code)))
+    .Some(.Failed(i18n.Fill1(tr("Server error (HTTP %u)."), code)))
+}
+
+/// What a request gave, and the address it ended at.
+struct Fetched {
+    Data own bytes.Bytes
+    Url String
+
+    /// The answer as text, with what is not UTF-8 replaced.
+    fn Text(self) String { texts.MadeValid(self.Data) }
+}
+
+struct step {
+    status i32
+    location String
+    data own bytes.Bytes
+}
+
+/// Asks for one address without following where it points.
+fn oneStep(url String, stop concurrent.Cancellation) Result<step, String> {
+    const limit u64 = 67108864
+    const created = sinty.NewHttpRequest("GET", url, bytes.FromText(""), 30, limit) else problem { return .Err(problem) }
+    var request = created
+    request.FollowRedirects = false
+    request.SetHeader("User-Agent", UserAgent()) else { return .Err("The request is not valid") }
+    const opened = bytes.NewBuilder(limit) else { return .Err("The response is too large") }
+    var body = opened
+    const head = sinty.HttpStream($request, stop,
+        fn(found sinty.HttpHead) Result<bool, String> capture(limit) {
+            const length = found.Length else { return .Ok(true) }
+            if length > limit return .Err("The response is too large")
+            .Ok(true)
+        },
+        fn(piece bytes.Bytes, progress sinty.HttpProgress) Result<void, String> capture(&body) {
+            discard progress
+            body.Write(piece) else { return .Err("The response is too large") }
+            .Ok
+        }
+    ) else problem { return .Err(problem) }
+    const data = body.Finish() else { return .Err("The response is too large") }
+    const target = head.Header("Location") else { "" }
+    .Ok(step { status = head.Status location = target data = data })
+}
+
+fn pointsElsewhere(status i32) bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// Downloads an address into memory. Blocks: call it from a worker, like the functions below.
+fn Fetch(url String, stop concurrent.Cancellation) Result<Fetched, NetError> {
+    if !isWebAddress(url) return .Err(.Failed(tr("Invalid web address.")))
+    var address = text.Copy(url)
+    var hops = 0
+    while hops <= 20 {
+        const answer = oneStep(address, stop) else problem {
+            if stop.IsRequested() return .Err(.Cancelled)
+            return .Err(.Failed(friendly(problem)))
+        }
+        const step { status as status location as location data as data } = answer
+        if !pointsElsewhere(status) || location == "" {
+            match statusProblem(status) {
+                Some(problem): { return .Err(problem) }
+                None: { return .Ok(Fetched { Data = data Url = address }) }
+            }
+        }
+        const next = gio.UriResolveRelativeEncoded(address, location) else {
+            return .Err(.Failed(tr("Invalid web address.")))
+        }
+        address = next
+        hops += 1
+    }
+    .Err(.Failed("Too many redirects"))
+}
+
+fn feedProblem(problem FeedError) NetError { .Unreadable(FeedErrorText(problem)) }
+
+/// Reads the show at an address, following a web page to the feed it names.
+fn FetchShow(url String, stop concurrent.Cancellation) Result<Show, NetError> {
+    const found = Fetch(url, stop) else problem { return .Err(problem) }
+    const problem = match ParseFeedBytes(found.Data, url) {
+        Ok(show): { return .Ok(show) }
+        Err(reason): reason
+    }
+    const page = found.Text()
+    if !IsNotAFeed(problem) && !text.Contains(texts.Lower(page), "<html") return .Err(feedProblem(problem))
+    const other = FindAlternate(page) else { return .Err(.Unreadable(tr("This address is not a podcast feed."))) }
+    const address = match gio.UriResolveRelativeEncoded(found.Url, other) {
+        Ok(resolved): resolved
+        Err(_): other
+    }
+    const again = Fetch(address, stop) else reason { return .Err(reason) }
+    match ParseFeedBytes(again.Data, address) {
+        Ok(show): .Ok(show)
+        Err(reason): .Err(feedProblem(reason))
+    }
+}
+
+/// Reads the chapters file of an episode.
+fn FetchChapters(url String, stop concurrent.Cancellation) Result<col.Vec<Chapter>, NetError> {
+    const found = Fetch(url, stop) else problem { return .Err(problem) }
+    if dataSize(found.Data) > 4194304 return .Err(.Failed(tr("The chapters file is too large.")))
+    match ParseChapters(found.Text()) {
+        Ok(list): .Ok(list)
+        Err(reason): .Err(.Unreadable(reason))
+    }
+}
+
+fn currentCountry() String {
+    var names = gio.LanguageNames()
+    const language = names.PopFront() else { return "" }
+    const halves = texts.Cut(language, "_")
+    if !halves.Found || halves.Before == "" || text.ByteLen(halves.After) < 2 return ""
+    texts.Slice(halves.After, 0, 2)
+}
+
+/// Searches for podcasts in the store of the user's country.
+fn SearchShows(term String, stop concurrent.Cancellation) Result<col.Vec<SearchResult>, NetError> {
+    const found = Fetch(SearchAddress(term, currentCountry()), stop) else problem { return .Err(problem) }
+    match ParseSearch(found.Text()) {
+        Ok(list): .Ok(list)
+        Err(_): .Err(.Failed(tr("Unexpected reply from the search service.")))
+    }
+}

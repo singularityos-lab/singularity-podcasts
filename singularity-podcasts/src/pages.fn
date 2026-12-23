@@ -1,0 +1,770 @@
+package main
+
+import podcasts
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import std.concurrent
+import std.text
+import texts
+
+fn followEvent(event PlayerEvent) void {
+    match event {
+        State: { playerMoved() }
+        Episode: { playerMoved() }
+        Tick: { playerTicked() }
+        Failed(message): { ShowError(tr("Can't Play the Episode"), message) }
+        Finished(episode): { playerFinished(episode) }
+        _: {}
+    }
+}
+
+fn clearChildren(box sit.Box) void {
+    while true {
+        const child = box.GetFirstChild() else { break }
+        box.Remove(child)
+    }
+}
+
+fn clearRows(list sit.ListBox) void {
+    while true {
+        const child = list.GetFirstChild() else { break }
+        list.Remove(child)
+    }
+}
+
+fn pillButton(label String) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("pill")
+    button
+}
+
+fn pageTitle(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass("podcasts-page-title")
+    label.SetXalign(0.0)
+    label
+}
+
+fn hintLabel(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass("dim-label")
+    label.SetXalign(0.0)
+    label.SetWrap(true)
+    label
+}
+
+fn episodeListBox() sit.ListBox {
+    const list = sit.NewListBox()
+    list.AddCssClass("podcasts-list")
+    list.SetSelectionMode(.None)
+    list
+}
+
+fn buildWelcome() sinty.WelcomePage {
+    const welcome = sinty.NewWelcomePage("dev.sinty.podcasts", tr("Podcasts"), tr("Follow shows and resume where you stopped"))
+    welcome.AddAction("audio-x-generic", tr("Add Podcast"), tr("Search the directory or enter a feed address"),
+        fn() void { AddPodcast() })
+    welcome.AddAction("folder-download", tr("Import Subscriptions"), tr("Bring your shows from another app with an OPML file"),
+        fn() void { ImportOpml() })
+    welcome
+}
+
+fn buildGridPage() sit.FlowBox {
+    const grid = sit.NewFlowBox()
+    grid.AddCssClass("podcasts-grid")
+    grid.SetSelectionMode(.None)
+    grid.SetActivateOnSingleClick(true)
+    grid.SetHomogeneous(true)
+    grid.SetMinChildrenPerLine(1)
+    grid.SetMaxChildrenPerLine(8)
+    grid.SetColumnSpacing(12)
+    grid.SetRowSpacing(16)
+    grid.SetValign(.Start)
+    grid.SetFilterFunc(fn(child sit.FlowBoxChild) bool {
+        const query = currentQuery()
+        if query == "" return true
+        const show = FindShow(cardUrl(child)) else { return true }
+        texts.Cut(texts.Lower(show.Title), query).Found || texts.Cut(texts.Lower(show.Author), query).Found
+    })
+    discard grid.OnChildActivated(fn(child sit.FlowBoxChild) void {
+        const url = cardUrl(child)
+        if url != "" { OpenShow(url) }
+    })
+    grid
+}
+
+fn cardUrl(child sit.FlowBoxChild) String {
+    const wanted = sinty.WidgetKey(child)
+    ui.With(fn(state windowState) String capture(wanted) {
+        var found = ""
+        state.cards.Each(fn(at i32, card showCard) void capture(wanted, &found) {
+            discard at
+            if text.Equal(card.key, wanted) { found = text.Copy(card.url) }
+        })
+        found
+    })
+}
+
+fn renderGrid() void {
+    const w = parts() else { return }
+    while true {
+        const child = w.grid.GetFirstChild() else { break }
+        w.grid.Remove(child)
+    }
+    ui.Edit(fn(&state windowState) void { state.cards.Clear() })
+    const shows = ShowList()
+    var at = 0
+    while at < shows.Len() {
+        w.grid.Append(newShowCard(col.At(shows, at)))
+        at += 1
+    }
+}
+
+fn newShowCard(show podcasts.Show) sit.FlowBoxChild {
+    const card = sit.NewFlowBoxChild()
+    sinty.FocusSetKey(card, .Some("show:" + show.FeedUrl))
+    card.AddCssClass("podcasts-card")
+    var pending Option<showCard> = .Some(showCard { key = sinty.WidgetKey(card) url = text.Copy(show.FeedUrl) })
+    ui.Edit(fn(&state windowState) void capture(&pending) {
+        const added = replace pending with .None else { return }
+        state.cards.Push($added)
+    })
+    const box = sit.NewBox(.Vertical, 6)
+    const overlay = sit.NewOverlay()
+    const art = NewArtworkView(164, 14, false)
+    art.SetUrl(show.ImageUrl)
+    overlay.SetChild(art.Widget.Widget)
+    const unplayed = UnplayedOf(show.FeedUrl)
+    if unplayed > 0 {
+        const badge = sit.NewLabel(if unplayed > 99 { "99+" } else { wholeText(unplayed) })
+        badge.AddCssClass("podcasts-badge")
+        badge.SetHalign(.End)
+        badge.SetValign(.Start)
+        badge.SetMarginTop(8)
+        badge.SetMarginEnd(8)
+        badge.SetTooltipText(i18n.Fill1(trN("%d unplayed episode", "%d unplayed episodes", unplayed), wholeText(unplayed)))
+        overlay.AddOverlay(badge)
+    }
+    box.Append(overlay)
+    const title = sit.NewLabel(show.Title)
+    title.AddCssClass("podcasts-card-title")
+    title.SetXalign(0.0)
+    title.SetWrap(true)
+    title.SetLines(2)
+    title.SetEllipsize(.End)
+    title.SetMaxWidthChars(18)
+    box.Append(title)
+    if show.Author != "" {
+        const author = captionLabel(show.Author)
+        author.SetMaxWidthChars(22)
+        box.Append(author)
+    }
+    card.SetChild(box)
+    const opener = text.Copy(show.FeedUrl)
+    const click = sit.NewGestureClick()
+    click.SetButton(3)
+    discard click.OnPressed(fn(presses i32, x f64, y f64) void capture($opener, card) {
+        discard presses
+        openCardMenu(card, opener, x, y)
+    })
+    card.AddController(click)
+    const held = text.Copy(show.FeedUrl)
+    const press = sit.NewGestureLongPress()
+    discard press.OnPressed(fn(x f64, y f64) void capture($held, card) { openCardMenu(card, held, x, y) })
+    card.AddController(press)
+    card
+}
+
+fn openCardMenu(card sit.FlowBoxChild, url String, x f64, y f64) void {
+    const menu = sinty.NewContextMenu(card)
+    const first = text.Copy(url)
+    menu.AddItem(tr("Open"), "document-open-symbolic", fn() void capture($first) { OpenShow(first) })
+    const second = text.Copy(url)
+    menu.AddItem(tr("Refresh"), "view-refresh-symbolic", fn() void capture($second) { RefreshShow(second) })
+    const third = text.Copy(url)
+    menu.AddItem(tr("Mark All as Played"), "object-select-symbolic", fn() void capture($third) { MarkAllPlayed(third) })
+    const fourth = text.Copy(url)
+    menu.AddItem(tr("Playback Settings"), "emblem-system-symbolic", fn() void capture($fourth) { ShowSettings(fourth) })
+    menu.AddSeparator()
+    const fifth = text.Copy(url)
+    menu.AddStyledItem(tr("Unsubscribe"), "user-trash-symbolic", "destructive", fn() void capture($fifth) { ConfirmUnsubscribe(fifth) })
+    menu.PointAt(sinty.TruncateToInt(x), sinty.TruncateToInt(y))
+    menu.Popup()
+}
+
+fn matchesQuery(episode podcasts.Episode, query String) bool {
+    if query == "" return true
+    if texts.Cut(texts.Lower(episode.Title), query).Found return true
+    texts.Cut(texts.Lower(ShowTitle(episode.ShowUrl)), query).Found
+}
+
+/// The episodes that match the search, at most the limit of the page, and how many match.
+struct shownEpisodes {
+    list col.Vec<podcasts.Episode>
+    total i32
+}
+
+fn matchingEpisodes(episodes col.Vec<podcasts.Episode>) shownEpisodes {
+    const query = currentQuery()
+    const limit = ui.With(fn(state windowState) i32 { state.limit })
+    var shown = shownEpisodes { list = col.NewVec<podcasts.Episode>() total = 0 }
+    episodes.Each(fn(at i32, episode podcasts.Episode) void capture(query, limit, &shown) {
+        discard at
+        if !matchesQuery(episode, query) return
+        shown.total += 1
+        if shown.list.Len() < limit { shown.list.Push(episode.Clone()) }
+    })
+    shown
+}
+
+fn appendRows(list sit.ListBox, episodes col.Vec<podcasts.Episode>, withShow bool) void {
+    episodes.Each(fn(at i32, episode podcasts.Episode) void capture(list, withShow) {
+        discard at
+        const row = newEpisodeRow(episode, withShow)
+        list.Append(row.row)
+    })
+}
+
+fn nextEpisode(show podcasts.Show) Option<podcasts.Episode> {
+    var started = -1
+    var fresh = -1
+    show.Episodes.Each(fn(at i32, episode podcasts.Episode) void capture(&started, &fresh) {
+        if started < 0 && episode.InProgress() { started = at }
+        if fresh < 0 && !episode.Played { fresh = at }
+    })
+    if started >= 0 return .Some(col.At(show.Episodes, started))
+    if fresh >= 0 return .Some(col.At(show.Episodes, fresh))
+    if show.Episodes.Len() > 0 return .Some(col.At(show.Episodes, 0))
+    .None
+}
+
+fn showFacts(show podcasts.Show) String {
+    var facts = texts.NewList()
+    const count = show.Episodes.Len()
+    facts.Append(i18n.Fill1(trN("%d episode", "%d episodes", count), wholeText(count)))
+    const unplayed = show.Unplayed()
+    if unplayed > 0 { facts.Append(i18n.Fill1(trN("%d unplayed", "%d unplayed", unplayed), wholeText(unplayed))) }
+    if show.Refreshed > 0 {
+        const day = podcasts.DateText(show.Refreshed)
+        const near = day == tr("Today") || day == tr("Yesterday")
+        facts.Append(i18n.Fill1(tr("Updated %s"), if near { texts.Lower(day) } else { text.Copy(day) }))
+    }
+    texts.Join(facts, " · ")
+}
+
+fn renderShow(url String) void {
+    const w = parts() else { return }
+    clearChildren(w.showBox)
+    const show = WholeShow(url) else { return }
+    const head = sit.NewBox(.Horizontal, 22)
+    const art = NewArtworkView(168, 16, false)
+    art.Widget.Widget.SetValign(.Start)
+    art.SetUrl(show.ImageUrl)
+    head.Append(art.Widget.Widget)
+    const info = sit.NewBox(.Vertical, 6)
+    info.SetHexpand(true)
+    info.SetValign(.Center)
+    const title = sit.NewLabel(show.Title)
+    title.AddCssClass("podcasts-show-title")
+    title.SetXalign(0.0)
+    title.SetWrap(true)
+    title.SetSelectable(true)
+    info.Append(title)
+    if show.Author != "" { info.Append(hintLabel(show.Author)) }
+    const facts = sit.NewLabel(showFacts(show))
+    facts.AddCssClass("dim-label")
+    facts.AddCssClass("caption")
+    facts.SetXalign(0.0)
+    info.Append(facts)
+    addDescription(info, show.Description)
+    info.Append(showButtons(show))
+    head.Append(info)
+    w.showBox.Append(head)
+    if show.Error != "" {
+        const problem = sit.NewLabel(i18n.Fill1(tr("The last refresh failed: %s"), show.Error))
+        problem.AddCssClass("error")
+        problem.SetXalign(0.0)
+        problem.SetWrap(true)
+        w.showBox.Append(problem)
+    }
+    const shown = matchingEpisodes(show.Episodes)
+    if shown.total == 0 {
+        const none = sit.NewLabel(if currentQuery() != "" { tr("No matching episodes.") } else { tr("No episodes yet.") })
+        none.AddCssClass("dim-label")
+        none.SetMarginTop(12)
+        w.showBox.Append(none)
+        return
+    }
+    const list = episodeListBox()
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void { openRow(row) })
+    appendRows(list, shown.list, false)
+    w.showBox.Append(list)
+    const hidden = shown.total - shown.list.Len()
+    if hidden > 0 { w.showBox.Append(moreButton(hidden)) }
+}
+
+fn addDescription(info sit.Box, value String) void {
+    if value == "" return
+    const label = sit.NewLabel(value)
+    label.SetXalign(0.0)
+    label.SetWrap(true)
+    label.SetLines(4)
+    label.SetEllipsize(.End)
+    label.SetMarginTop(4)
+    info.Append(label)
+    if text.ByteLen(value) <= 240 && !texts.Cut(value, "\n").Found return
+    const more = sit.NewButtonWithLabel(tr("Read More"))
+    more.AddCssClass("flat")
+    more.SetHalign(.Start)
+    discard more.OnClicked(fn() void capture(label, more) {
+        const closed = label.GetLines() == 4
+        label.SetLines(if closed { -1 } else { 4 })
+        label.SetEllipsize(if closed { .None } else { .End })
+        more.SetLabel(if closed { tr("Show Less") } else { tr("Read More") })
+    })
+    info.Append(more)
+}
+
+fn showButtons(show podcasts.Show) sit.Box {
+    const row = sit.NewBox(.Horizontal, 8)
+    row.SetMarginTop(6)
+    match nextEpisode(show) {
+        Some(next): {
+            const play = pillButton(if next.InProgress() { tr("Resume") } else { tr("Play Latest") })
+            play.AddCssClass("suggested-action")
+            play.SetTooltipText(next.Title)
+            const id = next.Id()
+            discard play.OnClicked(fn() void capture($id) { PlayId(id) })
+            row.Append(play)
+        }
+        None: {}
+    }
+    const playback = pillButton(tr("Playback Settings"))
+    const url = text.Copy(show.FeedUrl)
+    discard playback.OnClicked(fn() void capture($url) { ShowSettings(url) })
+    row.Append(playback)
+    if show.Link != "" {
+        const link = text.Copy(show.Link)
+        const web = pillButton(tr("Website"))
+        discard web.OnClicked(fn() void capture($link) { openLink(link) })
+        row.Append(web)
+    }
+    row
+}
+
+/// The button that shows more episodes of a long page.
+fn moreButton(hidden i32) sit.Button {
+    const count = if hidden < 60 { hidden } else { 60 }
+    const button = pillButton(i18n.Fill1(trN("Show %d More Episode", "Show %d More Episodes", count), wholeText(count)))
+    button.SetHalign(.Center)
+    discard button.OnClicked(fn() void {
+        const w = parts() else { return }
+        setLimit(ui.With(fn(state windowState) i32 { state.limit }) + 60)
+        const place = if section() == "show" { w.showScroll.GetVadjustment().GetValue() } else { 0.0 }
+        rebuild()
+        if section() != "show" return
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(place) {
+            const open = parts() else { return false }
+            open.showScroll.GetVadjustment().SetValue(place)
+            false
+        })
+    })
+    button
+}
+
+fn buildListPage() listParts {
+    const box = sit.NewBox(.Vertical, 6)
+    box.AddCssClass("podcasts-page")
+    const title = pageTitle("")
+    box.Append(title)
+    const hint = hintLabel("")
+    box.Append(hint)
+    const list = episodeListBox()
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void { openRow(row) })
+    list.SetMarginTop(6)
+    box.Append(list)
+    const empty = sit.NewBox(.Vertical, 0)
+    empty.SetVexpand(true)
+    const stack = sit.NewStack()
+    discard stack.AddNamed(pageScroll(sinty.NewClamp(box, 860)), "list")
+    discard stack.AddNamed(empty, "empty")
+    listParts { title = title hint = hint list = list stack = stack empty = empty }
+}
+
+fn listedFor(id String) col.Vec<podcasts.Episode> {
+    if id == "progress" return WithLibrary<col.Vec<podcasts.Episode>>(fn(library podcasts.Library) col.Vec<podcasts.Episode> { library.InProgress() })
+    if id != "downloads" {
+        return WithLibrary<col.Vec<podcasts.Episode>>(fn(library podcasts.Library) col.Vec<podcasts.Episode> { library.Latest(400) })
+    }
+    const kept = WithLibrary<col.Vec<podcasts.Episode>>(fn(library podcasts.Library) col.Vec<podcasts.Episode> { library.Downloaded() })
+    var list = col.NewVec<podcasts.Episode>()
+    const running = ActiveDownloads()
+    var at = running.Len()
+    while at > 0 {
+        at -= 1
+        const episode = col.At(running, at)
+        if !holdsEpisode(kept, episode.Id()) { list.Push($episode) }
+    }
+    kept.Each(fn(index i32, episode podcasts.Episode) void capture(&list) {
+        discard index
+        list.Push(episode.Clone())
+    })
+    list
+}
+
+fn holdsEpisode(list col.Vec<podcasts.Episode>, id podcasts.EpisodeId) bool {
+    var found = false
+    list.Each(fn(at i32, episode podcasts.Episode) void capture(&found, id) {
+        discard at
+        if episode.Id().Same(id) { found = true }
+    })
+    found
+}
+
+fn nameList(w windowParts, id String) void {
+    if id == "progress" {
+        w.list.title.SetLabel(tr("In Progress"))
+        w.list.hint.SetLabel(tr("Episodes you started and have not finished"))
+        return
+    }
+    if id == "downloads" {
+        w.list.title.SetLabel(tr("Downloads"))
+        w.list.hint.SetLabel(tr("Episodes saved on this computer, to listen without a connection"))
+        return
+    }
+    w.list.title.SetLabel(tr("New Episodes"))
+    w.list.hint.SetLabel(tr("The latest episodes of all your shows"))
+}
+
+fn renderList(id String) void {
+    const w = parts() else { return }
+    clearRows(w.list.list)
+    nameList(w, id)
+    const shown = matchingEpisodes(listedFor(id))
+    appendRows(w.list.list, shown.list, true)
+    const hidden = shown.total - shown.list.Len()
+    if hidden > 0 {
+        const row = sit.NewListBoxRow()
+        row.SetActivatable(false)
+        row.SetChild(moreButton(hidden))
+        w.list.list.Append(row)
+    }
+    if shown.total > 0 {
+        w.list.stack.SetVisibleChildName("list")
+        return
+    }
+    const searching = currentQuery() != ""
+    const key = if searching { "query" } else { text.Copy(id) }
+    const same = ui.With(fn(state windowState) bool capture(key) { text.Equal(state.emptyKey, key) })
+    if !same || w.list.empty.GetFirstChild().IsNone() {
+        ui.Edit(fn(&state windowState) void capture(key) { state.emptyKey = text.Copy(key) })
+        clearChildren(w.list.empty)
+        w.list.empty.Append(if searching { noResults().Root } else { emptySection(id).Root })
+    }
+    w.list.stack.SetVisibleChildName("empty")
+}
+
+fn noResults() sinty.StatusPage {
+    const page = sinty.NewStatusPage("system-search", tr("No Results"), tr("No matching episodes."))
+    page.Root.SetVexpand(true)
+    const clear = pillButton(tr("Clear Search"))
+    clear.AddCssClass("suggested-action")
+    clear.SetHalign(.Center)
+    discard clear.OnClicked(fn() void {
+        const w = parts() else { return }
+        w.search.Clear()
+    })
+    page.SetChild(.Some(clear.AsWidget()))
+    page
+}
+
+fn sectionWelcome(title String, subtitle String) sinty.WelcomePage {
+    const welcome = sinty.NewWelcomePage("dev.sinty.podcasts", title, subtitle)
+    welcome.SetSection(true)
+    welcome.Root.SetVexpand(true)
+    welcome
+}
+
+fn emptySection(id String) sinty.WelcomePage {
+    if id == "progress" {
+        const page = sectionWelcome(tr("Nothing in Progress"), tr("No episodes in progress."))
+        page.AddAction("document-open-recent", tr("New Episodes"), tr("Start something new to listen to"), fn() void { GoTo("new") })
+        page.AddAction("folder-music", tr("Your Shows"), tr("Pick an episode from a show you follow"), fn() void { GoTo("shows") })
+        return page
+    }
+    if id == "downloads" {
+        const page = sectionWelcome(tr("No Downloads"), tr("No downloaded episodes."))
+        page.AddAction("document-open-recent", tr("New Episodes"), tr("Find an episode to download"), fn() void { GoTo("new") })
+        page.AddAction("folder-music", tr("Your Shows"), tr("Browse the episodes of a show you follow"), fn() void { GoTo("shows") })
+        return page
+    }
+    const page = sectionWelcome(tr("No Episodes Yet"), tr("No new episodes."))
+    page.AddAction("emblem-synchronizing", tr("Refresh"), tr("Look for new episodes of your shows"), fn() void { RefreshAll(false) })
+    page.AddAction("folder-music", tr("Your Shows"), tr("Browse the shows you follow"), fn() void { GoTo("shows") })
+    page.AddAction("system-search", tr("Discover"), tr("Find new podcasts in the directory"), fn() void { GoTo("discover") })
+    page
+}
+
+fn buildQueuePage() queueParts {
+    const box = sit.NewBox(.Vertical, 6)
+    box.AddCssClass("podcasts-page")
+    const head = sit.NewBox(.Horizontal, 12)
+    const lines = sit.NewBox(.Vertical, 2)
+    lines.SetHexpand(true)
+    lines.Append(pageTitle(tr("Up Next")))
+    lines.Append(hintLabel(tr("Episodes play one after another. Drag them to change the order.")))
+    head.Append(lines)
+    const clear = pillButton(tr("Clear"))
+    clear.SetValign(.Center)
+    discard clear.OnClicked(fn() void { ConfirmClearQueue() })
+    head.Append(clear)
+    box.Append(head)
+    const list = episodeListBox()
+    list.SetMarginTop(6)
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void { openRow(row) })
+    box.Append(list)
+    const empty = sectionWelcome(tr("Nothing Up Next"), tr("Queue episodes with Add to Up Next or Play Next."))
+    empty.AddAction("document-open-recent", tr("New Episodes"), tr("Pick the latest episodes of your shows"), fn() void { GoTo("new") })
+    empty.AddAction("folder-music", tr("Your Shows"), tr("Browse the shows you follow"), fn() void { GoTo("shows") })
+    const stack = sit.NewStack()
+    discard stack.AddNamed(pageScroll(sinty.NewClamp(box, 860)), "list")
+    discard stack.AddNamed(empty.Root, "empty")
+    queueParts { list = list stack = stack }
+}
+
+fn renderQueue() void {
+    const w = parts() else { return }
+    clearRows(w.queue.list)
+    const episodes = QueuedEpisodes()
+    var at = 0
+    while at < episodes.Len() {
+        w.queue.list.Append(newQueueRow(col.At(episodes, at), at))
+        at += 1
+    }
+    w.queue.stack.SetVisibleChildName(if episodes.Len() == 0 { "empty" } else { "list" })
+}
+
+fn newQueueRow(episode podcasts.Episode, index i32) sit.ListBoxRow {
+    const made = newEpisodeRow(episode, true)
+    const row = made.row
+    const handle = sit.NewImageFromIconName("list-drag-handle-symbolic")
+    handle.AddCssClass("dim-label")
+    handle.SetValign(.Center)
+    handle.SetTooltipText(tr("Drag to reorder"))
+    made.box.Prepend(handle)
+    const drop = roundButton("list-remove-symbolic")
+    drop.SetValign(.Center)
+    drop.SetTooltipText(tr("Remove from Up Next"))
+    sinty.SetAccessibleLabel(drop, tr("Remove from Up Next"))
+    const id = episode.Id()
+    discard drop.OnClicked(fn() void capture($id) { Dequeue(id) })
+    made.box.InsertChildAfter(drop, made.play)
+    const drag = sit.NewDragSource()
+    drag.SetActions(sit.DragActionMove())
+    discard drag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture(index) {
+        discard x
+        discard y
+        .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(wholeText(index))))
+    })
+    discard drag.OnDragBegin(fn(started sit.Drag) void capture(drag, row) {
+        discard started
+        drag.SetIcon(.Some(sit.NewWidgetPaintable(row).AsPaintable()), 24, 24)
+        row.AddCssClass("podcasts-dragging")
+    })
+    discard drag.OnDragEnd(fn(ended sit.Drag, moved bool) void capture(row) {
+        discard ended
+        discard moved
+        row.RemoveCssClass("podcasts-dragging")
+    })
+    row.AddController(drag)
+    const target = sit.NewDropTarget(sit.ContentTypeString(), sit.DragActionMove())
+    discard target.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(row, index) {
+        discard x
+        const start = sinty.ParseInt(value.GetString())
+        const middle = f64.From(row.GetHeight() / 2)
+        var place = index
+        if start < index && y < middle { place -= 1 }
+        if start > index && y > middle { place += 1 }
+        MoveQueued(start, place)
+    })
+    row.AddController(target)
+    row
+}
+
+fn buildDiscoverPage() discoverParts {
+    const box = sit.NewBox(.Vertical, 6)
+    box.AddCssClass("podcasts-page")
+    box.Append(pageTitle(tr("Discover")))
+    const credit = sit.NewLabel(tr("Results from the Apple Podcasts directory"))
+    credit.AddCssClass("dim-label")
+    credit.AddCssClass("caption")
+    credit.SetXalign(0.0)
+    box.Append(credit)
+    const list = episodeListBox()
+    list.SetMarginTop(6)
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void { openResult(row) })
+    box.Append(list)
+    const status = sinty.NewStatusPage("dev.sinty.podcasts", "", "")
+    status.Root.SetVexpand(true)
+    const spinner = sit.NewSpinner()
+    const button = sit.NewButton()
+    button.AddCssClass("pill")
+    button.SetHalign(.Center)
+    discard button.OnClicked(fn() void {
+        const wanted = ui.With(fn(state windowState) String { text.Copy(state.discoverAction) })
+        if wanted == "retry" { runDiscover(lastSearch(), true) }
+        if wanted == "add" { AddPodcast() }
+    })
+    const inner = sit.NewBox(.Vertical, 12)
+    inner.Append(spinner)
+    inner.Append(button)
+    status.SetChild(.Some(inner.AsWidget()))
+    const idle = sinty.NewWelcomePage("dev.sinty.podcasts", tr("Find New Podcasts"), tr("Search by name, topic or host."))
+    idle.SetSection(true)
+    idle.AddAction("system-search", tr("Search the Directory"), tr("Look up shows by name, topic or host"), fn() void { focusSearch() })
+    idle.AddAction("audio-x-generic", tr("Add by Address"), tr("Follow a show with its feed address"), fn() void { AddPodcast() })
+    idle.AddAction("folder-download", tr("Import Subscriptions"), tr("Bring your shows from another app with an OPML file"),
+        fn() void { ImportOpml() })
+    const stack = sit.NewStack()
+    discard stack.AddNamed(pageScroll(sinty.NewClamp(box, 860)), "results")
+    discard stack.AddNamed(status.Root, "status")
+    discard stack.AddNamed(idle.Root, "idle")
+    stack.SetVisibleChildName("idle")
+    discoverParts { stack = stack list = list status = status spinner = spinner button = button }
+}
+
+/// Tells how the search goes in place of its results.
+fn discoverState(title String, description String, busy bool, next String) void {
+    const w = parts() else { return }
+    w.discover.status.SetTitle(title)
+    w.discover.status.SetDescription(description)
+    w.discover.spinner.SetSpinning(busy)
+    w.discover.spinner.SetVisible(busy)
+    ui.Edit(fn(&state windowState) void capture(next) { state.discoverAction = text.Copy(next) })
+    w.discover.button.SetVisible(next != "")
+    w.discover.button.SetLabel(if next == "retry" { tr("Try Again") } else { tr("Add by Address") })
+    w.discover.stack.SetVisibleChildName("status")
+}
+
+fn cancelSearch() void {
+    var held Option<concurrent.CancellationSource> = .None
+    ui.Edit(fn(&state windowState) void capture(&held) { held = replace state.searching with .None })
+    const running = held else { return }
+    running.Cancel()
+}
+
+fn runDiscover(typed String, force bool) void {
+    const w = parts() else { return }
+    const term = texts.Trim(typed)
+    if term == "" return
+    cancelSearchTimer()
+    if podcasts.LooksLikeUrl(term) && texts.Cut(term, "/").Found {
+        Subscribe(podcasts.NormalizeUrl(term), true)
+        return
+    }
+    const shown = w.discover.stack.GetVisibleChildName() == "results"
+    if !force && shown && term == lastSearch() return
+    cancelSearch()
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    var pending Option<concurrent.CancellationSource> = .Some($source)
+    const serial = ui.Edit(fn(&state windowState) i32 capture(&pending, term) {
+        state.searching = replace pending with .None
+        state.lastSearch = text.Copy(term)
+        state.searchSerial += 1
+        state.searchSerial
+    })
+    discoverState(tr("Searching"), term, true, "")
+    const asked = text.Copy(term)
+    discard sinty.RunCancellable<Result<col.Vec<podcasts.SearchResult>, podcasts.NetError>>(
+        token,
+        fn(stop concurrent.Cancellation) Result<col.Vec<podcasts.SearchResult>, podcasts.NetError> capture($asked) { podcasts.SearchShows(asked, stop) },
+        fn(found Result<col.Vec<podcasts.SearchResult>, podcasts.NetError>) void capture($term, serial) {
+            if parts().IsNone() || serial != ui.With(fn(state windowState) i32 { state.searchSerial }) return
+            match found {
+                Ok(results): { showResults(results, term) }
+                Err(problem): {
+                    if podcasts.WasCancelled(problem) return
+                    discoverState(tr("Search Is Not Available"), podcasts.NetErrorText(problem), false, "retry")
+                }
+            }
+        }
+    )
+}
+
+fn showResults(results col.Vec<podcasts.SearchResult>, term String) void {
+    const w = parts() else { return }
+    clearRows(w.discover.list)
+    ui.Edit(fn(&state windowState) void { state.results.Clear() })
+    if results.Len() == 0 {
+        discoverState(tr("No Podcasts Found"),
+            i18n.Fill1(tr("Nothing matches “%s”. Add the show by its feed address instead."), term), false, "add")
+        return
+    }
+    results.Each(fn(at i32, result podcasts.SearchResult) void capture(w) {
+        discard at
+        w.discover.list.Append(newResultRow(result))
+    })
+    syncResults()
+    w.discover.stack.SetVisibleChildName("results")
+}
+
+fn newResultRow(result podcasts.SearchResult) sit.ListBoxRow {
+    const row = sit.NewListBoxRow()
+    const box = sit.NewBox(.Horizontal, 12)
+    const art = NewArtworkView(56, 10, false)
+    art.Widget.Widget.SetValign(.Center)
+    art.SetUrl(result.Artwork)
+    box.Append(art.Widget.Widget)
+    const lines = middleLines()
+    lines.Append(titleLabel(result.Title))
+    var facts = texts.NewList()
+    if result.Author != "" { facts.Append(text.Copy(result.Author)) }
+    if result.Genre != "" { facts.Append(text.Copy(result.Genre)) }
+    if result.Episodes > 0 {
+        facts.Append(i18n.Fill1(trN("%d episode", "%d episodes", result.Episodes), wholeText(result.Episodes)))
+    }
+    lines.Append(captionLabel(texts.Join(facts, " · ")))
+    box.Append(lines)
+    const add = sit.NewButton()
+    add.AddCssClass("pill")
+    add.SetValign(.Center)
+    const url = text.Copy(result.FeedUrl)
+    discard add.OnClicked(fn() void capture($url) { if HasShow(url) { OpenShow(url) } else { Subscribe(url, false) } })
+    box.Append(add)
+    row.SetChild(box)
+    var pending Option<resultRow> = .Some(resultRow { key = sinty.WidgetKey(row) url = text.Copy(result.FeedUrl) button = add })
+    ui.Edit(fn(&state windowState) void capture(&pending) {
+        const added = replace pending with .None else { return }
+        state.results.Push($added)
+    })
+    row
+}
+
+fn openResult(row sit.ListBoxRow) void {
+    const wanted = sinty.WidgetKey(row)
+    const url = ui.With(fn(state windowState) String capture(wanted) {
+        var found = ""
+        state.results.Each(fn(at i32, known resultRow) void capture(wanted, &found) {
+            discard at
+            if text.Equal(known.key, wanted) { found = text.Copy(known.url) }
+        })
+        found
+    })
+    if url == "" return
+    if HasShow(url) { OpenShow(url) } else { Subscribe(url, true) }
+}
+
+/// Tells in each result whether its show is followed.
+fn syncResults() void {
+    ui.With(fn(state windowState) void {
+        state.results.Each(fn(at i32, row resultRow) void {
+            discard at
+            const have = HasShow(row.url)
+            row.button.SetLabel(if have { tr("Open") } else { tr("Subscribe") })
+            if have { row.button.RemoveCssClass("suggested-action") } else { row.button.AddCssClass("suggested-action") }
+        })
+    })
+}

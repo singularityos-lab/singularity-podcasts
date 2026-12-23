@@ -1,0 +1,436 @@
+package podcasts
+
+import reals
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.xmldoc as xml
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+extern c fn nativeOpen(path *const u8, mode *const u8) *void as fopen
+extern c fn nativeRead(block *void, size usize, count usize, stream *void) usize as fread
+extern c fn nativeClose(stream *void) i32 as fclose
+
+/// A named part of an episode; an unknown end is -1.
+struct Chapter implements col.Cloner<Chapter> {
+    Start f64
+    End f64
+    Title String
+    Url String
+    Image String
+
+    fn Clone(self) Chapter {
+        Chapter {
+            Start = self.Start End = self.End Title = text.Copy(self.Title) Url = text.Copy(self.Url)
+            Image = text.Copy(self.Image)
+        }
+    }
+
+    fn WriteJson(self, &writer json.Writer) void {
+        writer.BeginObject()
+        writer.SetMemberName("start")
+        writer.AddDoubleValue(self.Start)
+        writer.SetMemberName("end")
+        writer.AddDoubleValue(self.End)
+        writeText(&writer, "title", self.Title)
+        if self.Url != "" { writeText(&writer, "url", self.Url) }
+        if self.Image != "" { writeText(&writer, "image", self.Image) }
+        writer.EndObject()
+    }
+}
+
+fn NewChapter() Chapter { Chapter { Start = 0.0 End = -1.0 Title = "" Url = "" Image = "" } }
+
+fn ChapterFrom($object own tree.Object) Chapter {
+    var o = object
+    var c = NewChapter()
+    c.Start = takeSeconds(&o, "start")
+    c.End = takeSeconds(&o, "end")
+    c.Title = json.TakeText(&o, "title", "")
+    c.Url = json.TakeText(&o, "url", "")
+    c.Image = json.TakeText(&o, "image", "")
+    c
+}
+
+/// Reads a member as seconds, a number or a time such as 1:02:03; -1 when it is neither.
+fn takeSeconds(&object tree.Object, name String) f64 {
+    const value = object.Take(name) else { return -1.0 }
+    match value {
+        Number(kept): {
+            const number tree.Value = .Number(kept)
+            return json.DoubleOf(number)
+        }
+        Text(found): { return ParseTime(found) }
+        _: { return -1.0 }
+    }
+}
+
+fn PodcastSpace() String { "https://podcastindex.org/namespace/1.0" }
+
+fn SimpleChaptersSpace() String { "http://podlove.org/simple-chapters" }
+
+/// The most chapters an episode keeps.
+fn MaxChapters() i32 { 500 }
+
+/// Reads a time such as 1:02:03.5 in seconds, or -1.
+fn ParseTime(raw String) f64 {
+    const value = texts.Trim(raw)
+    if value == "" return -1.0
+    const parts = texts.Split(value, 58)
+    if parts.Len() > 3 return -1.0
+    var total = 0.0
+    var at = 0
+    while at < parts.Len() {
+        const part = texts.Trim(parts.At(at))
+        if part == "" return -1.0
+        var dots = 0
+        var index u64 = 0
+        while index < text.ByteLen(part) {
+            const code = texts.ByteAt(part, index)
+            if code != 46 && !isDigit(code) return -1.0
+            if code == 46 { dots += 1 }
+            index += 1
+        }
+        const allowed = if at == parts.Len() - 1 { 1 } else { 0 }
+        if dots > allowed return -1.0
+        const number = reals.Scan(part).Value
+        if at > 0 && number >= 60.0 return -1.0
+        total = total * 60.0 + number
+        at += 1
+    }
+    total
+}
+
+fn takeAddress(&object tree.Object, name String) String { texts.Trim(json.TakeText(&object, name, "")) }
+
+/// Why a chapters file was refused; both reasons are final, so the file is not asked for again.
+fn invalidChapters() String { tr("The chapters file is not valid.") }
+
+/// Reads the chapters of a podcast namespace file.
+fn ParseChapters(source String) Result<col.Vec<Chapter>, String> {
+    const parsed = tree.Parse(source) else problem { return .Err(json.ErrorText(source, problem)) }
+    const root = match parsed {
+        Object(found): found
+        _: { return .Err(invalidChapters()) }
+    }
+    var o = root
+    const listed = json.TakeArray(&o, "chapters") else { return .Err(invalidChapters()) }
+    var entries = listed
+    var list = col.NewVec<Chapter>()
+    while list.Len() < MaxChapters() {
+        const value = entries.PopFront() else { break }
+        match value {
+            Object(found): {
+                const read = listedChapter($found)
+                match read {
+                    Some(chapter): { list.Push($chapter) }
+                    None: {}
+                }
+            }
+            _: {}
+        }
+    }
+    NormalizeChapters(&list)
+    .Ok(list)
+}
+
+fn listedChapter($object own tree.Object) Option<Chapter> {
+    var o = object
+    if !json.TakeBool(&o, "toc", true) return .None
+    var chapter = NewChapter()
+    chapter.Start = takeSeconds(&o, "startTime")
+    if chapter.Start < 0.0 return .None
+    chapter.End = takeSeconds(&o, "endTime")
+    chapter.Title = PlainText(texts.Trim(json.TakeText(&o, "title", "")))
+    chapter.Url = takeAddress(&o, "url")
+    chapter.Image = takeAddress(&o, "img")
+    .Some(chapter)
+}
+
+/// Reads the simple chapters a feed holds.
+fn ParseSimpleChapters(holder xml.Node) col.Vec<Chapter> {
+    var list = col.NewVec<Chapter>()
+    if holder.IsNull() return list
+    var node = holder.Children()
+    while !node.IsNull() && list.Len() < MaxChapters() {
+        if node.IsElementNamed("chapter") && spaceOf(node) == SimpleChaptersSpace() {
+            var chapter = NewChapter()
+            chapter.Start = ParseTime(attr(node, "start"))
+            chapter.Title = PlainText(attr(node, "title"))
+            chapter.Url = attr(node, "href")
+            chapter.Image = attr(node, "image")
+            if chapter.Start >= 0.0 { list.Push($chapter) }
+        }
+        node = node.Next()
+    }
+    NormalizeChapters(&list)
+    list
+}
+
+fn startOf(list col.Vec<Chapter>, at i32) f64 {
+    var start = 0.0
+    list.Visit(at, fn(chapter Chapter) void capture(&start) { start = chapter.Start })
+    start
+}
+
+/// Sorts the chapters, drops doubles, names the unnamed ones and closes the open ones.
+fn NormalizeChapters(&list col.Vec<Chapter>) void {
+    list.Sort(fn(first Chapter, second Chapter) i32 { earlier(first.Start, second.Start) })
+    var last = list.Len() - 1
+    while last > 0 {
+        if reals.Abs(startOf(list, last) - startOf(list, last - 1)) < 0.001 { discard list.RemoveAt(last) }
+        last -= 1
+    }
+    const count = list.Len()
+    var at = 0
+    while at < count {
+        const ends = at + 1 < count
+        const next = if ends { startOf(list, at + 1) } else { -1.0 }
+        const name = i18n.Fill1(tr("Chapter %d"), format.I32(at + 1))
+        list.Edit(at, fn(&chapter Chapter) void capture(ends, next, name) {
+            if chapter.Title == "" { chapter.Title = text.Copy(name) }
+            if chapter.End <= chapter.Start || (ends && chapter.End > next) { chapter.End = next }
+        })
+        at += 1
+    }
+}
+
+fn earlier(first f64, second f64) i32 {
+    if first < second return -1
+    if first > second return 1
+    0
+}
+
+/// Gives the chapter playing at a time, or -1.
+fn ChapterAt(list col.Vec<Chapter>, position f64) i32 {
+    var found = -1
+    list.Each(fn(at i32, chapter Chapter) void capture(&found, position) {
+        if found == at - 1 && chapter.Start <= position + 0.001 { found = at }
+    })
+    found
+}
+
+fn byteOf(data bytes.Bytes, at i64) i64 {
+    if at < 0 return 0
+    const place = u64.From(at) else { return 0 }
+    const byte = data.At(place) else { return 0 }
+    const value = i64.From(byte) else { return 0 }
+    value
+}
+
+fn dataSize(data bytes.Bytes) i64 {
+    const size = data.Len() else { return 0 }
+    const value = i64.From(size) else { return 0 }
+    value
+}
+
+fn wide(data bytes.Bytes, at i64) i64 {
+    byteOf(data, at) * 16777216 + byteOf(data, at + 1) * 65536 + byteOf(data, at + 2) * 256 + byteOf(data, at + 3)
+}
+
+/// Reads a size of four bytes with seven bits each.
+fn syncSafe(data bytes.Bytes, at i64) i64 {
+    (byteOf(data, at) & 127) * 2097152 + (byteOf(data, at + 1) & 127) * 16384 + (byteOf(data, at + 2) & 127) * 128 +
+        (byteOf(data, at + 3) & 127)
+}
+
+fn part(data bytes.Bytes, from i64, to i64) own bytes.Bytes {
+    const first = u64.From(from) else { return bytes.FromText("") }
+    const last = u64.From(to) else { return bytes.FromText("") }
+    const piece = data.Slice(first, last) else { return bytes.FromText("") }
+    piece
+}
+
+/// Drops the zero bytes added after each 255.
+fn withoutSync(data bytes.Bytes) own bytes.Bytes {
+    const size = dataSize(data)
+    const capacity = u64.From(size + 1) else { return bytes.FromText("") }
+    const opened = bytes.NewBuilder(capacity) else { return bytes.FromText("") }
+    var builder = opened
+    var at i64 = 0
+    while at < size {
+        const byte = byteOf(data, at)
+        const code = u64.From(byte) else { 0 }
+        builder.WriteByte(code) else { break }
+        const padded = byte == 255 && at + 1 < size && byteOf(data, at + 1) == 0
+        at += 1
+        if padded { at += 1 }
+    }
+    const made = builder.Finish() else { return bytes.FromText("") }
+    made
+}
+
+fn tagText(tag bytes.Bytes, from i64, to i64) String {
+    if from >= to return ""
+    const coding = byteOf(tag, from)
+    if coding == 0 return trimmedTag(latinText(tag, from + 1, to))
+    if coding == 1 {
+        const mark = byteOf(tag, from + 1) * 256 + byteOf(tag, from + 2)
+        if to - from < 3 return ""
+        if mark == 65279 return trimmedTag(wideText(tag, from + 3, to, true))
+        if mark == 65534 return trimmedTag(wideText(tag, from + 3, to, false))
+        return trimmedTag(wideText(tag, from + 1, to, false))
+    }
+    if coding == 2 return trimmedTag(wideText(tag, from + 1, to, true))
+    trimmedTag(texts.MadeValid(part(tag, from + 1, textEnd(tag, from + 1, to))))
+}
+
+fn trimmedTag(value String) String { texts.Trim(value) }
+
+/// Finds the zero byte that ends a text, or its limit.
+fn textEnd(tag bytes.Bytes, from i64, to i64) i64 {
+    var at = from
+    while at < to && byteOf(tag, at) != 0 { at += 1 }
+    at
+}
+
+fn latinText(tag bytes.Bytes, from i64, to i64) String {
+    var pieces = texts.NewList()
+    const end = textEnd(tag, from, to)
+    var at = from
+    while at < end {
+        const code = u64.From(byteOf(tag, at)) else { 0 }
+        pieces.Append(texts.FromCode(code))
+        at += 1
+    }
+    texts.Join(pieces, "")
+}
+
+fn wideUnit(tag bytes.Bytes, at i64, bigFirst bool) i64 {
+    if bigFirst return byteOf(tag, at) * 256 + byteOf(tag, at + 1)
+    byteOf(tag, at + 1) * 256 + byteOf(tag, at)
+}
+
+/// Decodes UTF-16; a broken text gives nothing, as a failed conversion does.
+fn wideText(tag bytes.Bytes, from i64, to i64, bigFirst bool) String {
+    if (to - from) % 2 != 0 return ""
+    var pieces = texts.NewList()
+    var at = from
+    while at + 1 < to {
+        var code = wideUnit(tag, at, bigFirst)
+        at += 2
+        if code == 0 break
+        if code >= 56320 && code <= 57343 return ""
+        if code >= 55296 && code <= 56319 {
+            if at + 1 >= to return ""
+            const low = wideUnit(tag, at, bigFirst)
+            if low < 56320 || low > 57343 return ""
+            code = 65536 + (code - 55296) * 1024 + (low - 56320)
+            at += 2
+        }
+        const rune = u64.From(code) else { 0 }
+        pieces.Append(texts.FromCode(rune))
+    }
+    texts.Join(pieces, "")
+}
+
+/// Reads the chapters of an ID3 tag.
+fn ParseId3(data bytes.Bytes) col.Vec<Chapter> {
+    var list = col.NewVec<Chapter>()
+    const length = dataSize(data)
+    if length < 10 || !hasTag(data) return list
+    const major = byteOf(data, 3)
+    if major != 3 && major != 4 return list
+    const flags = byteOf(data, 5)
+    var size = syncSafe(data, 6)
+    if size <= 0 || size + 10 > length { size = length - 10 }
+    var tag = part(data, 10, 10 + size)
+    if major == 3 && (flags & 128) != 0 { tag = withoutSync(tag) }
+    var at i64 = 0
+    if (flags & 64) != 0 && dataSize(tag) >= 4 {
+        const extra = if major == 4 { syncSafe(tag, 0) } else { wide(tag, 0) + 4 }
+        if extra > dataSize(tag) return list
+        at = extra
+    }
+    discard readFrames(tag, at, dataSize(tag), major, &list, true)
+    NormalizeChapters(&list)
+    list
+}
+
+fn hasTag(data bytes.Bytes) bool { byteOf(data, 0) == 73 && byteOf(data, 1) == 68 && byteOf(data, 2) == 51 }
+
+fn isFrame(tag bytes.Bytes, at i64, name String) bool {
+    var index u64 = 0
+    while index < 4 {
+        const offset = i64.From(index) else { 0 }
+        const code = i64.From(texts.ByteAt(name, index)) else { 0 }
+        if byteOf(tag, at + offset) != code return false
+        index += 1
+    }
+    true
+}
+
+/// Walks the frames up to a limit; the outer ones give chapters, the inner ones a title.
+fn readFrames(tag bytes.Bytes, start i64, limit i64, major i64, &list col.Vec<Chapter>, top bool) String {
+    var title = ""
+    var at = start
+    while at + 10 <= limit {
+        if byteOf(tag, at) == 0 break
+        const size = if major == 4 { syncSafe(tag, at + 4) } else { wide(tag, at + 4) }
+        const body = at + 10
+        if size <= 0 || size > limit - body break
+        if top && isFrame(tag, at, "CHAP") && list.Len() < MaxChapters() {
+            match readChapter(tag, body, body + size, major) {
+                Some(chapter): { list.Push($chapter) }
+                None: {}
+            }
+        }
+        if !top && title == "" && isFrame(tag, at, "TIT2") { title = tagText(tag, body, body + size) }
+        at = body + size
+    }
+    title
+}
+
+fn readChapter(tag bytes.Bytes, from i64, to i64, major i64) Option<Chapter> {
+    const at = textEnd(tag, from, to) + 1
+    if at + 16 > to return .None
+    const start = wide(tag, at)
+    const end = wide(tag, at + 4)
+    var inner = col.NewVec<Chapter>()
+    var chapter = NewChapter()
+    chapter.Start = reals.Of(start) / 1000.0
+    chapter.End = if end == 4294967295 { -1.0 } else { reals.Of(end) / 1000.0 }
+    chapter.Title = readFrames(tag, at + 16, to, major, &inner, false)
+    .Some(chapter)
+}
+
+/// Reads the chapters of an audio file; blocks.
+fn ReadId3File(path String) Result<col.Vec<Chapter>, String> {
+    const none = col.NewVec<Chapter>()
+    const head = readPart(path, 10) else problem { return .Err(problem) }
+    if dataSize(head) < 10 || !hasTag(head) return .Ok(none)
+    const size = syncSafe(head, 6)
+    if size <= 0 || size > 67108864 return .Ok(none)
+    const all = readPart(path, 10 + size) else problem { return .Err(problem) }
+    .Ok(ParseId3(all))
+}
+
+/// Reads the first bytes of a file.
+fn readPart(path String, count i64) Result<own bytes.Bytes, String> {
+    const wanted = usize.From(count) else { return .Err("Invalid size") }
+    const name = texts.NewCText(path)
+    const mode = texts.NewCText("rbe")
+    var made Option<own bytes.Bytes> = .None
+    // SAFETY: both names outlive the calls, the block holds count bytes and is freed once.
+    unsafe {
+        const stream = nativeOpen(name.Pointer(), mode.Pointer())
+        if isNull(stream) return .Err(tr("Couldn't open the file."))
+        const block = nativeMalloc(wanted)
+        if !isNull(block) {
+            const got = nativeRead(block, 1, wanted, stream)
+            const copied = bytes.CopyFromRaw(pointerCast<*const u8>(block), u64.From(got))
+            match copied {
+                Ok(found): { made = .Some($found) }
+                Err(_): {}
+            }
+            nativeFree(block)
+        }
+        discard nativeClose(stream)
+    }
+    const data = made else { return .Err(tr("Couldn't open the file.")) }
+    .Ok(data)
+}

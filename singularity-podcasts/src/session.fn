@@ -1,0 +1,723 @@
+package main
+
+import keyfile
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+/// What changed among the things the app keeps.
+enum SessionChange {
+    /// The shows, or many episodes at once.
+    Library
+    /// What was heard of an episode.
+    Episode
+    Queue
+    /// The time left on the sleep timer.
+    Sleep
+    /// The sleep timer was set or ended.
+    SleepMode
+    /// The default effects.
+    Effects
+    Downloads
+}
+
+struct sessionState {
+    host Option<sinty.AppHost>
+    library podcasts.Library
+    queue podcasts.PlayQueue
+    sleep podcasts.SleepTimer
+    sleepEpisode Option<podcasts.EpisodeId>
+    sleepEnd f64
+    tick u32
+    settings Option<gio.Settings>
+    file keyfile.KeyFile
+    defaultRate f64
+    trim bool
+    boost bool
+    lastListened i64
+    badge i64
+    dockButtons bool
+    held bool
+    saveTimer u32
+    listeners col.Vec<sinty.Callback<SessionChange>>
+}
+
+@threadlocal
+var session sessionState = sessionState {
+    host = .None library = podcasts.OpenLibrary("") queue = podcasts.OpenQueue("") sleep = podcasts.NewSleepTimer() sleepEpisode = .None
+    sleepEnd = -1.0 tick = 0 settings = .None file = keyfile.New() defaultRate = 1.0 trim = false boost = false lastListened = 0
+    badge = -1 dockButtons = false held = false saveTimer = 0 listeners = col.NewVec<sinty.Callback<SessionChange>>()
+}
+
+fn stateFile() String { gio.BuildFilename(gio.XdgUserConfigDir(), "singularity/podcasts.ini") }
+
+/// Opens what the app keeps between runs and starts the player.
+fn StartSession(host sinty.AppHost) void {
+    var library Option<podcasts.Library> = .Some(podcasts.OpenLibrary(podcasts.DataFile("library.json")))
+    var queue Option<podcasts.PlayQueue> = .Some(podcasts.OpenQueue(podcasts.DataFile("queue.json")))
+    var settings = sinty.SafeSettings("dev.sinty.podcasts")
+    const opened = keyfile.Open(stateFile(), keyfile.NoFlags())
+    var file Option<keyfile.KeyFile> = match opened {
+        Ok(found): .Some($found)
+        Err(_): .None
+    }
+    session.Edit(fn(&state sessionState) void capture(host, &library, &queue, &settings, &file) {
+        state.host = .Some(host)
+        match replace library with .None {
+            Some(found): { state.library = $found }
+            None: {}
+        }
+        match replace queue with .None {
+            Some(found): { state.queue = $found }
+            None: {}
+        }
+        match replace file with .None {
+            Some(found): { state.file = $found }
+            None: {}
+        }
+        state.settings = replace settings with .None
+        discard state.queue.Prune(state.library)
+    })
+    OpenArtwork()
+    OpenPlayer()
+    restoreState()
+    OnPlayer(fn(event PlayerEvent) void { followPlayer(event) })
+    match podcastSettings() {
+        Some(kept): {
+            discard kept.OnChanged("", fn(key String) void { if key == "trim-silence" || key == "voice-boost" { tell(.Effects) } })
+        }
+        None: {}
+    }
+    watchDock(host)
+    updateBadge()
+}
+
+fn savedReal(key String) Option<f64> {
+    session.With(fn(state sessionState) Option<f64> capture(key) {
+        match state.file.Double("Playback", key) {
+            Ok(value): .Some(value)
+            Err(_): .None
+        }
+    })
+}
+
+fn restoreState() void {
+    match savedReal("rate") {
+        Some(rate): {
+            setDefaultRate(reals.Clamped(rate, 0.5, 3.0))
+            ChangeRate(DefaultRate())
+        }
+        None: {}
+    }
+    match savedReal("volume") {
+        Some(volume): { SetPlayerVolume(volume) }
+        None: {}
+    }
+    const kept = session.With(fn(state sessionState) String {
+        const value = state.file.String("Playback", "last-listened") else { "" }
+        value
+    })
+    match sinty.TryParseInt64(kept) {
+        Some(moment): { session.Edit(fn(&state sessionState) void capture(moment) { state.lastListened = moment }) }
+        None: { listenedNow() }
+    }
+}
+
+fn unixNow() i64 { gio.GetRealTime() / 1000000 }
+
+fn listenedNow() void {
+    session.Edit(fn(&state sessionState) void { state.lastListened = unixNow() })
+    SaveState()
+}
+
+/// Writes the speed, the volume and when something was last heard.
+fn SaveState() void {
+    const volume = reals.General(PlayerVolume(), 17)
+    const data = session.Edit(fn(&state sessionState) String capture(volume) {
+        const moment = u64.From(state.lastListened) else { 0 }
+        discard state.file.Set("Playback", "last-listened", texts.FormatUnsigned(moment, 10))
+        discard state.file.Set("Playback", "rate", reals.General(state.defaultRate, 17))
+        discard state.file.Set("Playback", "volume", volume)
+        state.file.Text()
+    })
+    const path = stateFile()
+    discard gio.MkdirWithParents(gio.PathDirname(path), 448)
+    discard gio.FileSetContents(path, bytes.FromText(data))
+}
+
+/// Ends playback and writes everything down.
+fn StopSession() void {
+    CancelDownloads()
+    KeepPosition()
+    SaveLibrary()
+    CancelSleep()
+    SaveState()
+    ReleasePlayer()
+    StopMpris()
+}
+
+/// Calls a handler after every change.
+fn OnSession($handler fn(SessionChange) void) void {
+    var pending Option<sinty.Callback<SessionChange>> = .Some(sinty.NewCallback<SessionChange>($handler))
+    session.Edit(fn(&state sessionState) void capture(&pending) {
+        const callback = replace pending with .None else { return }
+        state.listeners.Push($callback)
+    })
+}
+
+fn tell(change SessionChange) void {
+    const listeners = session.With(fn(state sessionState) col.Vec<sinty.Callback<SessionChange>> {
+        var copies = col.NewVec<sinty.Callback<SessionChange>>()
+        state.listeners.Each(fn(at i32, callback sinty.Callback<SessionChange>) void capture(&copies) {
+            discard at
+            copies.Push(callback.Clone())
+        })
+        copies
+    })
+    listeners.Each(fn(at i32, callback sinty.Callback<SessionChange>) void capture(change) {
+        discard at
+        callback.Call(change)
+    })
+    match change {
+        Library: { updateBadge() }
+        Episode: { updateBadge() }
+        _: {}
+    }
+}
+
+fn sessionHost() Option<sinty.AppHost> { session.With(fn(state sessionState) Option<sinty.AppHost> { state.host }) }
+
+fn podcastSettings() Option<gio.Settings> {
+    session.With(fn(state sessionState) Option<gio.Settings> {
+        match state.settings {
+            Some(found): .Some(found.Share())
+            None: .None
+        }
+    })
+}
+
+fn HasSettings() bool { podcastSettings().IsSome() }
+
+fn DefaultRate() f64 { session.With(fn(state sessionState) f64 { state.defaultRate }) }
+
+fn setDefaultRate(rate f64) void { session.Edit(fn(&state sessionState) void capture(rate) { state.defaultRate = rate }) }
+
+/// Tells whether silence is trimmed when a show does not say.
+fn TrimDefault() bool {
+    const settings = podcastSettings() else { return session.With(fn(state sessionState) bool { state.trim }) }
+    settings.GetBoolean("trim-silence")
+}
+
+fn SetTrimDefault(on bool) void {
+    match podcastSettings() {
+        Some(settings): { discard settings.SetBoolean("trim-silence", on) }
+        None: { session.Edit(fn(&state sessionState) void capture(on) { state.trim = on }) }
+    }
+}
+
+/// Tells whether voices are boosted when a show does not say.
+fn BoostDefault() bool {
+    const settings = podcastSettings() else { return session.With(fn(state sessionState) bool { state.boost }) }
+    settings.GetBoolean("voice-boost")
+}
+
+fn SetBoostDefault(on bool) void {
+    match podcastSettings() {
+        Some(settings): { discard settings.SetBoolean("voice-boost", on) }
+        None: { session.Edit(fn(&state sessionState) void capture(on) { state.boost = on }) }
+    }
+}
+
+/// Minutes last asked for with the custom sleep timer.
+fn CustomSleep() i32 {
+    const settings = podcastSettings() else { return 90 }
+    settings.GetInt("sleep-custom-minutes")
+}
+
+fn KeepCustomSleep(minutes i32) void {
+    const settings = podcastSettings() else { return }
+    discard settings.SetInt("sleep-custom-minutes", minutes)
+}
+
+/// Reads the library.
+fn WithLibrary<T>(read fn(podcasts.Library) T) T { session.With(fn(state sessionState) T capture(read) { read(state.library) }) }
+
+fn ShowCount() i32 { session.With(fn(state sessionState) i32 { state.library.Shows.Len() }) }
+
+/// The shows without their episodes.
+fn ShowList() col.Vec<podcasts.Show> {
+    session.With(fn(state sessionState) col.Vec<podcasts.Show> {
+        var list = col.NewVec<podcasts.Show>()
+        state.library.Shows.Each(fn(at i32, show podcasts.Show) void capture(&list) {
+            discard at
+            list.Push(show.Outside())
+        })
+        list
+    })
+}
+
+/// A show without its episodes.
+fn FindShow(url String) Option<podcasts.Show> {
+    session.With(fn(state sessionState) Option<podcasts.Show> capture(url) {
+        const at = state.library.IndexOf(url)
+        if at < 0 return .None
+        var found Option<podcasts.Show> = .None
+        state.library.Shows.Visit(at, fn(show podcasts.Show) void capture(&found) { found = .Some(show.Outside()) })
+        found
+    })
+}
+
+/// A show with all its episodes.
+fn WholeShow(url String) Option<podcasts.Show> {
+    session.With(fn(state sessionState) Option<podcasts.Show> capture(url) { state.library.FindShow(url) })
+}
+
+fn HasShow(url String) bool { session.With(fn(state sessionState) bool capture(url) { state.library.HasShow(url) }) }
+
+/// The title of a show, empty when it is gone.
+fn ShowTitle(url String) String {
+    const show = FindShow(url) else { return "" }
+    text.Copy(show.Title)
+}
+
+/// How many episodes of a show were not heard.
+fn UnplayedOf(url String) i32 {
+    session.With(fn(state sessionState) i32 capture(url) {
+        const at = state.library.IndexOf(url)
+        if at < 0 return 0
+        var count = 0
+        state.library.Shows.Visit(at, fn(show podcasts.Show) void capture(&count) { count = show.Unplayed() })
+        count
+    })
+}
+
+fn FindEpisode(id podcasts.EpisodeId) Option<podcasts.Episode> {
+    session.With(fn(state sessionState) Option<podcasts.Episode> capture(id) { state.library.FindEpisode(id) })
+}
+
+/// Changes an episode without telling anyone.
+fn EditEpisode(id podcasts.EpisodeId, change fn(&podcasts.Episode) void) void {
+    discard session.Edit(fn(&state sessionState) bool capture(id, change) { state.library.EditEpisode(id, change) })
+}
+
+/// Changes a show without telling anyone.
+fn EditShow(url String, change fn(&podcasts.Show) void) void {
+    discard session.Edit(fn(&state sessionState) bool capture(url, change) { state.library.EditShow(url, change) })
+}
+
+fn SaveLibrary() void {
+    const saved = session.Edit(fn(&state sessionState) bool { state.library.Save() })
+    if saved return
+    const problem = session.With(fn(state sessionState) String { text.Copy(state.library.Error) })
+    gio.Warning("singularity-podcasts", "podcasts: " + problem)
+}
+
+/// Writes the library within two seconds.
+fn SaveSoon() void {
+    if session.With(fn(state sessionState) bool { state.saveTimer != 0 }) return
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 2000, fn() bool {
+        session.Edit(fn(&state sessionState) void { state.saveTimer = 0 })
+        SaveLibrary()
+        false
+    })
+    session.Edit(fn(&state sessionState) void capture(timer) { state.saveTimer = timer })
+}
+
+fn LibraryChanged() void { tell(.Library) }
+
+/// Subscribes to a show, saves and tells.
+fn AddShow(show podcasts.Show) void {
+    session.Edit(fn(&state sessionState) void capture(show) { state.library.AddShow(show.Clone()) })
+    pruneQueue()
+    tell(.Library)
+}
+
+/// Drops a show with its downloads, saves and tells.
+fn RemoveShow(url String) void {
+    session.Edit(fn(&state sessionState) void capture(url) { state.library.RemoveShow(url) })
+    pruneQueue()
+    tell(.Library)
+}
+
+fn pruneQueue() void {
+    const dropped = session.Edit(fn(&state sessionState) bool { state.queue.Prune(state.library) })
+    if dropped { tell(.Queue) }
+}
+
+/// Brings a show up to date and counts its new episodes.
+fn MergeShow(url String, fresh podcasts.Show) i32 {
+    var known = fresh.Clone()
+    known.FeedUrl = text.Copy(url)
+    var pending Option<podcasts.Show> = .Some($known)
+    session.Edit(fn(&state sessionState) i32 capture(&pending) {
+        const held = replace pending with .None else { return 0 }
+        state.library.MergeShow($held)
+    })
+}
+
+/// Notes that every show was looked at.
+fn RefreshedNow() void { session.Edit(fn(&state sessionState) void { state.library.LastRefresh = unixNow() }) }
+
+fn LastRefresh() i64 { session.With(fn(state sessionState) i64 { state.library.LastRefresh }) }
+
+fn SetPlayed(id podcasts.EpisodeId, played bool) void {
+    discard session.Edit(fn(&state sessionState) bool capture(id, played) { state.library.SetPlayed(id, played) })
+    SaveSoon()
+    tell(.Episode)
+}
+
+fn SetPosition(id podcasts.EpisodeId, second i32) void {
+    discard session.Edit(fn(&state sessionState) bool capture(id, second) { state.library.SetPosition(id, second) })
+    SaveSoon()
+}
+
+fn MarkAllPlayed(url String) void {
+    session.Edit(fn(&state sessionState) void capture(url) { state.library.MarkAllPlayed(url) })
+    tell(.Library)
+}
+
+/// Deletes the file of an episode.
+fn DropDownload(id podcasts.EpisodeId) void {
+    const dropped = session.Edit(fn(&state sessionState) bool capture(id) { state.library.DeleteDownload(id) })
+    if !dropped return
+    SaveSoon()
+    tell(.Episode)
+}
+
+/// Keeps where the loaded episode is.
+fn KeepPosition() void {
+    const episode = CurrentEpisode() else { return }
+    SetPosition(episode.Id(), PlayerPosition())
+}
+
+fn QueueCount() i32 { session.With(fn(state sessionState) i32 { state.queue.Items.Len() }) }
+
+/// The place of an episode in the queue, or -1.
+fn QueueIndex(id podcasts.EpisodeId) i32 { session.With(fn(state sessionState) i32 capture(id) { state.queue.IndexOf(id) }) }
+
+fn QueuedEpisodes() col.Vec<podcasts.Episode> {
+    session.With(fn(state sessionState) col.Vec<podcasts.Episode> { state.queue.Resolve(state.library) })
+}
+
+fn editQueue(change fn(&podcasts.PlayQueue) bool) bool {
+    const changed = session.Edit(fn(&state sessionState) bool capture(change) { change(&state.queue) })
+    if changed { tell(.Queue) }
+    changed
+}
+
+fn Enqueue(id podcasts.EpisodeId) void { discard editQueue(fn(&queue podcasts.PlayQueue) bool capture(id) { queue.Add(id) }) }
+
+fn EnqueueNext(id podcasts.EpisodeId) void { discard editQueue(fn(&queue podcasts.PlayQueue) bool capture(id) { queue.AddNext(id) }) }
+
+fn Dequeue(id podcasts.EpisodeId) void { discard editQueue(fn(&queue podcasts.PlayQueue) bool capture(id) { queue.Remove(id) }) }
+
+fn MoveQueued(start i32, target i32) bool {
+    editQueue(fn(&queue podcasts.PlayQueue) bool capture(start, target) { queue.Move(start, target) })
+}
+
+fn ClearQueue() void { discard editQueue(fn(&queue podcasts.PlayQueue) bool { queue.Clear() }) }
+
+/// Takes the first episode of the queue.
+fn PopQueue() Option<podcasts.EpisodeId> {
+    const next = session.Edit(fn(&state sessionState) Option<podcasts.EpisodeId> { state.queue.Pop() })
+    if next.IsSome() { tell(.Queue) }
+    next
+}
+
+/// Tells whether silence is trimmed in the episodes of a show.
+fn trimsShow(show Option<podcasts.Show>) bool {
+    match show {
+        Some(found): { if found.TrimSilence >= 0 return found.TrimSilence == 1 }
+        None: {}
+    }
+    TrimDefault()
+}
+
+/// Tells whether voices are boosted in the episodes of a show.
+fn boostsShow(show Option<podcasts.Show>) bool {
+    match show {
+        Some(found): { if found.VoiceBoost >= 0 return found.VoiceBoost == 1 }
+        None: {}
+    }
+    BoostDefault()
+}
+
+fn rateOf(show Option<podcasts.Show>) f64 {
+    match show {
+        Some(found): { if found.Speed > 0.0 return found.Speed }
+        None: {}
+    }
+    DefaultRate()
+}
+
+/// The show of the episode loaded.
+fn CurrentShow() Option<podcasts.Show> {
+    const episode = CurrentEpisode() else { return .None }
+    FindShow(episode.ShowUrl)
+}
+
+/// Gives the effects, and the speed when asked, of the show that plays to the player.
+fn ApplyShowSettings(withRate bool) void {
+    if !HasEpisode() return
+    const show = CurrentShow()
+    SetEffects(trimsShow(show), boostsShow(show), true)
+    if withRate { ChangeRate(rateOf(show)) }
+}
+
+fn followPlayer(event PlayerEvent) void {
+    match event {
+        State: {
+            if PhaseIs(.Playing) {
+                listenedNow()
+                updateBadge()
+            }
+            syncDockButtons()
+        }
+        Episode: { syncDockButtons() }
+        _: {}
+    }
+}
+
+/// Keeps the app running after its window closes, from the first episode played for a request.
+fn HoldForPlayback() void {
+    const first = session.Edit(fn(&state sessionState) bool {
+        const was = state.held
+        state.held = true
+        !was
+    })
+    if !first return
+    const host = sessionHost() else { return }
+    host.Hold()
+}
+
+/// Counts the episodes published since something was last heard and not started yet.
+fn NewEpisodeCount() i64 {
+    session.With(fn(state sessionState) i64 {
+        var count i64 = 0
+        const since = state.lastListened
+        state.library.Shows.Each(fn(at i32, show podcasts.Show) void capture(&count, since) {
+            discard at
+            show.Episodes.Each(fn(place i32, episode podcasts.Episode) void capture(&count, since) {
+                discard place
+                if !episode.Played && episode.Position == 0 && episode.Published > since { count += 1 }
+            })
+        })
+        count
+    })
+}
+
+fn updateBadge() void {
+    const host = sessionHost() else { return }
+    const bus = host.Application.Bus() else { return }
+    const count = NewEpisodeCount()
+    const same = session.Edit(fn(&state sessionState) bool capture(count) {
+        const shown = state.badge == count
+        state.badge = count
+        shown
+    })
+    if same return
+    var facts = sinty.NewVariantBuilder("a{sv}")
+    facts.AddEntry("count", sinty.VariantInt64(count))
+    facts.AddEntry("count-visible", sinty.VariantBool(count > 0))
+    bus.Emit("/com/canonical/Unity/LauncherEntry", "com.canonical.Unity.LauncherEntry", "Update",
+        sinty.VariantTuple2(sinty.VariantText("application://dev.sinty.podcasts.desktop"), facts.End()))
+}
+
+fn watchDock(host sinty.AppHost) void {
+    const bus = host.Application.Bus() else { return }
+    discard bus.Subscribe("dev.sinty.Dock", "dev.sinty.Dock", "ActionInvoked", "/dev/sinty/Dock", "",
+        fn(sender String, parameters sinty.Variant) void {
+            discard sender
+            if texts.Lower(parameters.At(0).Text()) != "dev.sinty.podcasts" || !HasEpisode() return
+            const pressed = parameters.At(1).Text()
+            if pressed == "back30" { SkipPlayer(-30) }
+            if pressed == "forward30" { SkipPlayer(30) }
+        })
+    discard bus.WatchNameWith("dev.sinty.Dock", fn(name String, owner String) void {
+        discard name
+        discard owner
+        const shown = session.Edit(fn(&state sessionState) bool {
+            const had = state.dockButtons
+            state.dockButtons = false
+            state.badge = -1
+            had
+        })
+        if shown { syncDockButtons() }
+        updateBadge()
+    }, fn(name String) void { discard name })
+}
+
+fn dockButton(id String, icon String, tip String) sinty.Variant {
+    var facts = sinty.NewVariantBuilder("a{sv}")
+    facts.AddEntry("id", sinty.VariantText(id))
+    facts.AddEntry("icon", sinty.VariantText(icon))
+    facts.AddEntry("tooltip", sinty.VariantText(tip))
+    sinty.VariantTuple2(sinty.VariantText("button"), facts.End())
+}
+
+fn ignoreReply(reply Option<sinty.Variant>, failure String) void {
+    discard reply
+    discard failure
+}
+
+fn syncDockButtons() void {
+    const host = sessionHost() else { return }
+    const bus = host.Application.Bus() else { return }
+    const wanted = HasEpisode() && !PhaseIs(.Stopped)
+    const same = session.Edit(fn(&state sessionState) bool capture(wanted) {
+        const shown = state.dockButtons
+        state.dockButtons = wanted
+        shown == wanted
+    })
+    if same return
+    if !wanted {
+        bus.CallWith("dev.sinty.Dock", "/dev/sinty/Dock", "dev.sinty.Dock", "ClearSuffix",
+            sinty.VariantTuple1(sinty.VariantText("dev.sinty.podcasts")), sinty.BusCallNoAutoStart(), 2000, ignoreReply)
+        return
+    }
+    var widgets = sinty.NewVariantBuilder("a(sa{sv})")
+    widgets.Add(dockButton("back30", "media-seek-backward-symbolic", tr("Back 30 Seconds")))
+    widgets.Add(dockButton("forward30", "media-seek-forward-symbolic", tr("Forward 30 Seconds")))
+    bus.CallWith("dev.sinty.Dock", "/dev/sinty/Dock", "dev.sinty.Dock", "SetSuffix",
+        sinty.VariantTuple2(sinty.VariantText("dev.sinty.podcasts"), sinty.VariantBoxed(widgets.End())),
+        sinty.BusCallNoAutoStart(), 2000, ignoreReply)
+}
+
+/// The seconds of listening left in the episode, or -1 while its length is not known.
+fn EpisodeLeft() f64 {
+    if !HasEpisode() return -1.0
+    const length = PlayerDuration()
+    if length <= 0 return -1.0
+    listeningLeft(reals.Of(i64.From(length)))
+}
+
+fn listeningLeft(end f64) f64 { reals.Larger((end - reals.Of(PlayerMoment()) / 1000000.0) / PlayerRate(), 0.0) }
+
+fn clonedId(id Option<podcasts.EpisodeId>) Option<podcasts.EpisodeId> {
+    match id {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// The seconds left before the end the sleep timer waits for, or -1.
+fn sleepTrack() f64 {
+    match CurrentSleepMode() {
+        EndOfEpisode: EpisodeLeft()
+        EndOfChapter: {
+            const id = session.With(fn(state sessionState) Option<podcasts.EpisodeId> { clonedId(state.sleepEpisode) }) else { return -1.0 }
+            if !IsCurrent(id) return 0.0
+            const end = session.With(fn(state sessionState) f64 { state.sleepEnd })
+            const stop = if end > 0.0 { end } else { reals.Of(i64.From(PlayerDuration())) }
+            if stop <= 0.0 return -1.0
+            listeningLeft(stop)
+        }
+        _: -1.0
+    }
+}
+
+fn CurrentSleepMode() podcasts.SleepMode { session.With(fn(state sessionState) podcasts.SleepMode { state.sleep.Mode }) }
+
+fn SleepActive() bool { session.With(fn(state sessionState) bool { state.sleep.Active() }) }
+
+/// The seconds left on the sleep timer, or -1 while they are unknown.
+fn SleepRemaining() i32 {
+    const track = sleepTrack()
+    session.With(fn(state sessionState) i32 capture(track) { state.sleep.Remaining(podcasts.SleepNow(), track) })
+}
+
+/// The microseconds left of a timer in minutes, or -1.
+fn SleepTimeLeft() i64 { session.With(fn(state sessionState) i64 { state.sleep.TimeLeft(podcasts.SleepNow()) }) }
+
+fn StartSleep(minutes i32) void {
+    stopTicking()
+    session.Edit(fn(&state sessionState) void capture(minutes) { state.sleep.StartMinutes(minutes, podcasts.SleepNow()) })
+    sleepStarted()
+}
+
+/// Goes on with a timer that ends in some microseconds.
+fn StartSleepFor(left i64) void {
+    stopTicking()
+    session.Edit(fn(&state sessionState) void capture(left) { state.sleep.StartUntil(podcasts.SleepNow() + left) })
+    sleepStarted()
+}
+
+fn StartSleepAtEpisodeEnd() void {
+    stopTicking()
+    discard session.Edit(fn(&state sessionState) bool { state.sleep.StartTrack(.EndOfEpisode) })
+    sleepStarted()
+}
+
+/// Stops at the end of the chapter that plays.
+fn StartSleepAtChapterEnd() void {
+    const episode = CurrentEpisode() else { return }
+    const at = podcasts.ChapterAt(episode.Chapters, reals.Of(i64.From(PlayerPosition())))
+    const end = if at >= 0 { col.At(episode.Chapters, at).End } else { -1.0 }
+    const id = episode.Id()
+    stopTicking()
+    discard session.Edit(fn(&state sessionState) bool capture(id, end) {
+        state.sleepEpisode = .Some(id.Clone())
+        state.sleepEnd = end
+        state.sleep.StartTrack(.EndOfChapter)
+    })
+    sleepStarted()
+}
+
+fn CancelSleep() void {
+    if !session.Edit(fn(&state sessionState) bool { state.sleep.Cancel() }) return
+    stopTicking()
+    SetPlayerFade(1.0)
+    tell(.SleepMode)
+    tell(.Sleep)
+}
+
+/// Ends the sleep timer now, as at its end.
+fn FinishSleep() void {
+    if !session.Edit(fn(&state sessionState) bool { state.sleep.Finish() }) return
+    stopTicking()
+    sleepExpired()
+}
+
+fn sleepStarted() void {
+    SetPlayerFade(1.0)
+    const tick = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool { tickSleep() })
+    session.Edit(fn(&state sessionState) void capture(tick) { state.tick = tick })
+    tell(.SleepMode)
+    tell(.Sleep)
+}
+
+fn stopTicking() void {
+    const tick = session.Edit(fn(&state sessionState) u32 {
+        const running = state.tick
+        state.tick = 0
+        running
+    })
+    if tick != 0 { discard sit.RemoveSource(tick) }
+}
+
+fn tickSleep() bool {
+    const track = sleepTrack()
+    const expired = session.Edit(fn(&state sessionState) bool capture(track) { state.sleep.Update(podcasts.SleepNow(), track) })
+    SetPlayerFade(session.With(fn(state sessionState) f64 { state.sleep.Level }))
+    if expired || !SleepActive() {
+        session.Edit(fn(&state sessionState) void { state.tick = 0 })
+        if expired { sleepExpired() }
+        return false
+    }
+    tell(.Sleep)
+    true
+}
+
+fn sleepExpired() void {
+    if PlayerBusy() { PausePlayer() }
+    session.Edit(fn(&state sessionState) void { state.sleep.Settle() })
+    SetPlayerFade(1.0)
+    tell(.SleepMode)
+    tell(.Sleep)
+}

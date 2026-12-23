@@ -1,0 +1,158 @@
+package podcasts
+
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+fn entityCode(name String) u64 {
+    const names = texts.Split(
+        "amp lt gt quot apos nbsp hellip mdash ndash rsquo lsquo rdquo ldquo copy reg trade bull middot eacute egrave agrave aacute ograve oacute ugrave uacute igrave iacute auml ouml uuml szlig ccedil ntilde euro pound",
+        32
+    )
+    const codes = texts.Split(
+        "38 60 62 34 39 160 8230 8212 8211 8217 8216 8221 8220 169 174 8482 8226 183 233 232 224 225 242 243 249 250 236 237 228 246 252 223 231 241 8364 163",
+        32
+    )
+    var at = 0
+    while at < names.Len() {
+        if names.At(at) == name return numberIn(codes.At(at), 10)
+        at += 1
+    }
+    0
+}
+
+/// Reads the digits a text starts with, or 0 when there are too many.
+fn numberIn(value String, base u64) u64 {
+    var total u64 = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const digit = digitOf(texts.ByteAt(value, at))
+        if digit >= base break
+        total = total * base + digit
+        if total > 1114111 return 0
+        at += 1
+    }
+    total
+}
+
+fn digitOf(code u64) u64 {
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 97 && code <= 102 return code - 87
+    if code >= 65 && code <= 70 return code - 55
+    99
+}
+
+fn codeOfEntity(name String) u64 {
+    if text.StartsWith(name, "#x") || text.StartsWith(name, "#X") return numberIn(texts.Slice(name, 2, text.ByteLen(name)), 16)
+    if text.StartsWith(name, "#") return numberIn(texts.Slice(name, 1, text.ByteLen(name)), 10)
+    entityCode(name)
+}
+
+fn isScalar(code u64) bool { code != 0 && code <= 1114111 && (code < 55296 || code > 57343) }
+
+/// Replaces the character references of HTML; unknown ones stay as they are.
+fn DecodeEntities(value String) String {
+    if !text.Contains(value, "&") return text.Copy(value)
+    const size = text.ByteLen(value)
+    var pieces = texts.NewList()
+    var from u64 = 0
+    var at u64 = 0
+    while at < size {
+        var next = at + 1
+        if texts.ByteAt(value, at) == 38 {
+            const end = semicolon(value, at)
+            if end > at + 1 {
+                const code = codeOfEntity(texts.Slice(value, at + 1, end))
+                if isScalar(code) {
+                    pieces.Append(texts.Slice(value, from, at))
+                    pieces.Append(texts.FromCode(code))
+                    next = end + 1
+                    from = next
+                }
+            }
+        }
+        at = next
+    }
+    pieces.Append(texts.Slice(value, from, size))
+    texts.Join(pieces, "")
+}
+
+/// Finds the end of a reference at most 12 bytes long, or 0.
+fn semicolon(value String, start u64) u64 {
+    var at = start + 1
+    while at < text.ByteLen(value) && at - start <= 12 {
+        if texts.ByteAt(value, at) == 59 return at
+        at += 1
+    }
+    0
+}
+
+fn replaced(value String, pattern String, flags u32, fresh String) String {
+    const compiled = gio.NewRegex(pattern, flags, 0) else { return text.Copy(value) }
+    const result = compiled.ReplaceLiteral(value, 0, fresh) else { return text.Copy(value) }
+    result
+}
+
+/// Turns HTML into plain paragraphs.
+fn PlainText(html String) String {
+    if html == "" return ""
+    var value = texts.Replace(texts.Replace(html, "\r\n", "\n"), "\r", "\n")
+    if text.Contains(value, "<") && text.Contains(value, ">") {
+        const anyCase = gio.RegexCompileFlagsCaseless()
+        const across = gio.RegexCompileFlagsDotall()
+        value = replaced(value, "<!--.*?-->", across, "")
+        value = replaced(value, "<(script|style)[^>]*>.*?</\\1\\s*>", across | anyCase, "")
+        value = replaced(value, "\\s+", 0, " ")
+        value = replaced(value, "<br\\s*/?>", anyCase, "\n")
+        value = replaced(value, "<li[^>]*>", anyCase, "\n• ")
+        const blocks = "</?(p|div|ul|ol|h[1-6]|blockquote|table|tr|section|article)(\\s[^>]*)?>"
+        value = replaced(value, blocks, anyCase, "\n\n")
+        value = replaced(value, "<[^>]*>", 0, "")
+    }
+    value = texts.MadeValid(bytes.FromText(DecodeEntities(value)))
+    var pieces = texts.NewList()
+    const lines = texts.Split(value, 10)
+    var blank = 0
+    var at = 0
+    while at < lines.Len() {
+        const line = collapsed(lines.At(at))
+        at += 1
+        if line == "" {
+            blank += 1
+            continue
+        }
+        if pieces.Len() > 0 { pieces.Append(if blank > 0 { "\n\n" } else { "\n" }) }
+        pieces.Append($line)
+        blank = 0
+    }
+    texts.Join(pieces, "")
+}
+
+fn collapsed(line String) String {
+    var pieces = texts.NewList()
+    const size = text.ByteLen(line)
+    var at u64 = 0
+    while at < size {
+        while at < size {
+            const width = blankAt(line, at)
+            if width == 0 break
+            at += width
+        }
+        const from = at
+        while at < size && blankAt(line, at) == 0 {
+            const width = texts.RuneAt(line, at).Width
+            at += width
+        }
+        if at > from { pieces.Append(texts.Slice(line, from, at)) }
+    }
+    texts.Join(pieces, " ")
+}
+
+/// The bytes of the space at an offset, or 0.
+fn blankAt(line String, at u64) u64 {
+    const code = texts.ByteAt(line, at)
+    if code == 32 || code == 9 return 1
+    if code == 194 && texts.ByteAt(line, at + 1) == 160 return 2
+    0
+}

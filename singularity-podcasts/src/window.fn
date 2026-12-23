@@ -1,0 +1,698 @@
+package main
+
+import podcasts
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import std.concurrent
+import std.text
+import texts
+
+/// The page of the directory search.
+struct discoverParts {
+    stack sit.Stack
+    list sit.ListBox
+    status sinty.StatusPage
+    spinner sit.Spinner
+    button sit.Button
+}
+
+/// The page of a list of episodes.
+struct listParts {
+    title sit.Label
+    hint sit.Label
+    list sit.ListBox
+    stack sit.Stack
+    empty sit.Box
+}
+
+struct queueParts {
+    list sit.ListBox
+    stack sit.Stack
+}
+
+struct windowParts {
+    window sinty.AppWindow
+    stack sit.Stack
+    overlay sit.Overlay
+    toast sit.Label
+    grid sit.FlowBox
+    showBox sit.Box
+    showScroll sit.ScrolledWindow
+    list listParts
+    discover discoverParts
+    queue queueParts
+    back sit.Button
+    search sinty.SearchBubble
+    refresh sit.Button
+    more sit.Button
+    bar playerBar
+    barReveal sit.Revealer
+}
+
+/// A show in the grid, by the key of its card.
+struct showCard {
+    key String
+    url String
+}
+
+/// A found show in the results, by the key of its row.
+struct resultRow {
+    key String
+    url String
+    button sit.Button
+}
+
+struct windowState {
+    parts Option<windowParts>
+    section String
+    show String
+    navigation col.Map<sinty.SidebarRow>
+    rows col.Vec<episodeRow>
+    cards col.Vec<showCard>
+    results col.Vec<resultRow>
+    id3Checked col.Map<bool>
+    query String
+    limit i32
+    emptyKey String
+    lastSearch String
+    lastSaved i32
+    chapterIndex i32
+    refreshing bool
+    toastTimer u32
+    searchTimer u32
+    searching Option<concurrent.CancellationSource>
+    searchSerial i32
+    discoverAction String
+    followed bool
+}
+
+@threadlocal
+var ui windowState = windowState {
+    parts = .None section = "shows" show = "" navigation = col.NewMap<sinty.SidebarRow>() rows = col.NewVec<episodeRow>()
+    cards = col.NewVec<showCard>() results = col.NewVec<resultRow>() id3Checked = col.NewMap<bool>() query = "" limit = 60
+    emptyKey = "" lastSearch = "" lastSaved = 0 chapterIndex = -1 refreshing = false toastTimer = 0 searchTimer = 0
+    searching = .None searchSerial = 0 discoverAction = "" followed = false
+}
+
+fn parts() Option<windowParts> { ui.With(fn(state windowState) Option<windowParts> { state.parts }) }
+
+/// The window, while it is open.
+fn OpenedWindow() Option<sinty.AppWindow> {
+    const w = parts() else { return .None }
+    .Some(w.window)
+}
+
+fn section() String { ui.With(fn(state windowState) String { text.Copy(state.section) }) }
+
+fn openedShow() String { ui.With(fn(state windowState) String { text.Copy(state.show) }) }
+
+fn currentQuery() String { ui.With(fn(state windowState) String { text.Copy(state.query) }) }
+
+fn lastSearch() String { ui.With(fn(state windowState) String { text.Copy(state.lastSearch) }) }
+
+fn isRefreshing() bool { ui.With(fn(state windowState) bool { state.refreshing }) }
+
+fn setPlace(id String, show String) void {
+    ui.Edit(fn(&state windowState) void capture(id, show) {
+        state.section = text.Copy(id)
+        state.show = text.Copy(show)
+    })
+}
+
+fn setQuery(query String) void { ui.Edit(fn(&state windowState) void capture(query) { state.query = text.Copy(query) }) }
+
+fn setLimit(limit i32) void { ui.Edit(fn(&state windowState) void capture(limit) { state.limit = limit }) }
+
+/// Opens the window, or gives the one that is open.
+fn OpenPodcastsWindow(host sinty.AppHost) sinty.AppWindow {
+    match OpenedWindow() {
+        Some(open): { return open }
+        None: {}
+    }
+    const window = host.NewWindow(tr("Podcasts"), 1120, 760)
+    const sidebar = sinty.NewAppSidebar(220)
+    addNavigation(sidebar.Content, "shows", "view-grid-symbolic", tr("Shows"))
+    addNavigation(sidebar.Content, "new", "mail-unread-symbolic", tr("New Episodes"))
+    addNavigation(sidebar.Content, "queue", "view-list-symbolic", tr("Up Next"))
+    addNavigation(sidebar.Content, "progress", "document-open-recent-symbolic", tr("In Progress"))
+    addNavigation(sidebar.Content, "downloads", "folder-download-symbolic", tr("Downloads"))
+    addNavigation(sidebar.Content, "discover", "system-search-symbolic", tr("Discover"))
+    window.SetSidebar(sidebar.Root)
+    window.SetSidebarVisible(true)
+
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    stack.SetVexpand(true)
+    discard stack.AddNamed(buildWelcome().Root, "welcome")
+    const grid = buildGridPage()
+    discard stack.AddNamed(pageScroll(grid), "shows")
+    const showBox = sit.NewBox(.Vertical, 18)
+    showBox.AddCssClass("podcasts-page")
+    const showScroll = pageScroll(sinty.NewClamp(showBox, 860))
+    discard stack.AddNamed(showScroll, "show")
+    const list = buildListPage()
+    discard stack.AddNamed(list.stack, "list")
+    const discover = buildDiscoverPage()
+    discard stack.AddNamed(discover.stack, "discover")
+    const queue = buildQueuePage()
+    discard stack.AddNamed(queue.stack, "queue")
+
+    const overlay = sit.NewOverlay()
+    overlay.SetChild(stack)
+    overlay.SetVexpand(true)
+    const toast = newToast()
+    overlay.AddOverlay(toast)
+    const bar = newPlayerBar()
+    const barReveal = sit.NewRevealer()
+    barReveal.SetTransitionType(.SlideUp)
+    barReveal.SetChild(bar.root)
+    const content = sit.NewBox(.Vertical, 0)
+    content.Append(overlay)
+    content.Append(barReveal)
+    window.SetContent(content)
+
+    const back = window.AddBubbleIcon("go-previous-symbolic", tr("Back"), fn() void { goBack() })
+    const search = window.AddBubbleSearch(tr("Search Shows"), fn(value String) void { searched(value) })
+    discard search.Entry().OnActivate(fn() void capture(search) { if section() == "discover" { runDiscover(search.Text(), true) } })
+    discard window.AddBubbleIcon("list-add-symbolic", tr("Add Podcast (Ctrl+N)"), fn() void { AddPodcast() })
+    const refresh = window.AddBubbleIcon("view-refresh-symbolic", tr("Refresh (Ctrl+R)"), fn() void { RefreshAll(false) })
+    const more = window.AddBubbleIcon("view-more-symbolic", tr("More"), fn() void { openPageMenu() })
+
+    var made Option<windowParts> = .Some(windowParts {
+        window = window stack = stack overlay = overlay toast = toast grid = grid showBox = showBox showScroll = showScroll
+        list = list discover = discover queue = queue back = back search = search refresh = refresh more = more bar = bar
+        barReveal = barReveal
+    })
+    ui.Edit(fn(&state windowState) void capture(&made) {
+        state.parts = replace made with .None
+        state.section = "shows"
+        state.show = ""
+        state.query = ""
+        state.limit = 60
+        state.emptyKey = ""
+        state.lastSearch = ""
+        state.chapterIndex = -1
+    })
+    addCommands(window)
+    addKeys(window)
+    followSources()
+    discard window.Window.OnCloseRequest(fn() bool {
+        savePosition()
+        SaveLibrary()
+        SaveState()
+        false
+    })
+    discard window.Window.OnDestroy(fn() void { forgetWindow() })
+    rebuild()
+    playerMoved()
+    syncSleep()
+    window
+}
+
+fn pageScroll(child sit.Widget) sit.ScrolledWindow {
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetChild(child)
+    sinty.ApplyViewEdge(scroll)
+    scroll
+}
+
+fn addNavigation(box sit.Box, id String, icon String, label String) void {
+    const row = sinty.NewSidebarRow(icon, label)
+    const target = text.Copy(id)
+    discard row.Button.OnClicked(fn() void capture($target) { GoTo(target) })
+    box.Append(row.Button)
+    var pending Option<sinty.SidebarRow> = .Some($row)
+    ui.Edit(fn(&state windowState) void capture(id, &pending) {
+        const added = replace pending with .None else { return }
+        state.navigation.Set(id, $added)
+    })
+}
+
+fn followSources() void {
+    const followed = ui.Edit(fn(&state windowState) bool {
+        const was = state.followed
+        state.followed = true
+        was
+    })
+    if followed return
+    OnSession(fn(change SessionChange) void { if parts().IsSome() { sessionMoved(change) } })
+    OnPlayer(fn(event PlayerEvent) void { if parts().IsSome() { followEvent(event) } })
+    OnDownload(fn(event DownloadEvent) void { downloadMoved(event) })
+}
+
+fn sessionMoved(change SessionChange) void {
+    match change {
+        Library: { rebuild() }
+        Episode: { updateRows() }
+        Queue: {
+            updateCommands()
+            if section() == "queue" { rebuild() } else { updateRows() }
+        }
+        Sleep: { syncSleep() }
+        SleepMode: {
+            syncSleep()
+            updateCommands()
+        }
+        Effects: {
+            applyShowSettings(false)
+            syncEffectCommands()
+        }
+        Downloads: { updateRows() }
+    }
+}
+
+fn forgetWindow() void {
+    stopToast()
+    cancelSearchTimer()
+    cancelSearch()
+    cancelSeek()
+    ui.Edit(fn(&state windowState) void {
+        state.parts = .None
+        state.rows.Clear()
+        state.cards.Clear()
+        state.results.Clear()
+        state.navigation.Clear()
+        state.id3Checked.Clear()
+    })
+}
+
+/// Shows one of the pages of the sidebar.
+fn GoTo(id String) void {
+    const w = parts() else { return }
+    setPlace(id, "")
+    setLimit(60)
+    if w.search.Text() != "" { w.search.Clear() }
+    setQuery("")
+    rebuild()
+    if id != "discover" return
+    w.search.GrabFocusEntry()
+    const last = lastSearch()
+    if last != "" { w.search.SetText(last) }
+}
+
+fn setSearchText(value String) void {
+    const w = parts() else { return }
+    w.search.SetText(value)
+}
+
+fn goBack() void { if section() == "show" { GoTo("shows") } }
+
+/// Opens the page of a show.
+fn OpenShow(url String) void {
+    const w = parts() else { return }
+    setPlace("show", url)
+    setLimit(60)
+    if w.search.Text() != "" { w.search.Clear() }
+    setQuery("")
+    rebuild()
+    w.showScroll.GetVadjustment().SetValue(0.0)
+}
+
+fn searchHint(id String) String {
+    if id == "discover" return tr("Search the Directory")
+    if id == "shows" return tr("Search Shows")
+    tr("Search Episodes")
+}
+
+fn syncChrome() void {
+    const w = parts() else { return }
+    const id = section()
+    const active = if id == "show" { "shows" } else { text.Copy(id) }
+    ui.With(fn(state windowState) void capture(active) {
+        state.navigation.Each(fn(name String, row sinty.SidebarRow) void capture(active) { row.SetActive(text.Equal(name, active)) })
+    })
+    w.back.SetVisible(id == "show")
+    updateCommands()
+    const any = ShowCount() > 0
+    w.more.SetVisible(id == "show" || (id == "shows" && any))
+    w.refresh.SetVisible(any && id != "discover")
+    w.refresh.SetSensitive(!isRefreshing())
+    w.search.SetPlaceholder(searchHint(id))
+}
+
+/// Draws the page of the place shown.
+fn rebuild() void {
+    const w = parts() else { return }
+    const shown = openedShow()
+    if shown != "" && !HasShow(shown) { setPlace("shows", "") }
+    ui.Edit(fn(&state windowState) void { state.rows.Clear() })
+    w.stack.SetVisibleChildName(renderPage(section()))
+    syncChrome()
+}
+
+fn renderPage(id String) String {
+    if id == "discover" {
+        syncResults()
+        return "discover"
+    }
+    if ShowCount() == 0 return "welcome"
+    if id == "show" && openedShow() != "" {
+        renderShow(openedShow())
+        return "show"
+    }
+    if id == "queue" {
+        renderQueue()
+        return "queue"
+    }
+    if id == "shows" {
+        renderGrid()
+        return "shows"
+    }
+    renderList(id)
+    "list"
+}
+
+fn cancelSearchTimer() void {
+    const timer = ui.Edit(fn(&state windowState) u32 {
+        const running = state.searchTimer
+        state.searchTimer = 0
+        running
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
+}
+
+fn searched(value String) void {
+    const w = parts() else { return }
+    if section() == "discover" {
+        cancelSearchTimer()
+        if text.ByteLen(texts.Trim(value)) < 3 return
+        const timer = sit.AddTimeout(sit.PriorityDefault(), 600, fn() bool {
+            ui.Edit(fn(&state windowState) void { state.searchTimer = 0 })
+            match parts() {
+                Some(open): { runDiscover(open.search.Text(), false) }
+                None: {}
+            }
+            false
+        })
+        ui.Edit(fn(&state windowState) void capture(timer) { state.searchTimer = timer })
+        return
+    }
+    const query = texts.Lower(texts.Trim(value))
+    if query == currentQuery() return
+    setQuery(query)
+    setLimit(60)
+    if section() == "shows" {
+        w.grid.InvalidateFilter()
+        return
+    }
+    if ShowCount() > 0 { rebuild() }
+}
+
+fn openLink(link String) void {
+    const w = parts() else { return }
+    sinty.Launch(w.window.Window, link)
+}
+
+fn copyAddress(value String) void {
+    const w = parts() else { return }
+    sinty.CopyText(w.window.Window, value)
+    showToast(tr("Address copied"), 3)
+}
+
+fn openPageMenu() void {
+    const w = parts() else { return }
+    const menu = sinty.NewContextMenu(w.overlay)
+    match sit.ComputeBounds(w.more, w.overlay) {
+        Some(area): {
+            menu.Popover.SetPointingTo(.Some(sit.Rectangle {
+                X = sinty.TruncateToInt(area.X) Y = sinty.TruncateToInt(area.Y)
+                Width = sinty.TruncateToInt(area.Width) Height = sinty.TruncateToInt(area.Height)
+            }))
+        }
+        None: {}
+    }
+    menu.Popover.SetPosition(.Bottom)
+    const url = if section() == "show" { openedShow() } else { "" }
+    if url != "" {
+        fillShowMenu(menu, url)
+    } else {
+        menu.AddItem(tr("Import Subscriptions…"), "document-open-symbolic", fn() void { ImportOpml() })
+        menu.AddItem(tr("Export Subscriptions…"), "document-save-symbolic", fn() void { ExportOpml() })
+    }
+    menu.Popup()
+}
+
+fn fillShowMenu(menu sinty.ContextMenu, url String) void {
+    const show = FindShow(url) else { return }
+    const first = text.Copy(url)
+    menu.AddItem(tr("Refresh Show"), "view-refresh-symbolic", fn() void capture($first) { RefreshShow(first) })
+    const second = text.Copy(url)
+    menu.AddItem(tr("Mark All as Played"), "object-select-symbolic", fn() void capture($second) { MarkAllPlayed(second) })
+    const third = text.Copy(url)
+    menu.AddItem(tr("Playback Settings"), "emblem-system-symbolic", fn() void capture($third) { ShowSettings(third) })
+    if show.Link != "" {
+        const link = text.Copy(show.Link)
+        menu.AddItem(tr("Open Website"), "web-browser-symbolic", fn() void capture($link) { openLink(link) })
+    }
+    const feed = text.Copy(url)
+    menu.AddItem(tr("Copy Feed Address"), "edit-copy-symbolic", fn() void capture($feed) { copyAddress(feed) })
+    menu.AddSeparator()
+    const dropped = text.Copy(url)
+    menu.AddStyledItem(tr("Unsubscribe"), "user-trash-symbolic", "destructive", fn() void capture($dropped) { ConfirmUnsubscribe(dropped) })
+}
+
+fn enable(name String, on bool) void {
+    const w = parts() else { return }
+    w.window.EnableCommand(name, on)
+}
+
+fn updateCommands() void {
+    const w = parts() else { return }
+    const has = HasEpisode()
+    const chapters = match CurrentEpisode() {
+        Some(episode): episode.Chapters.Len() > 0
+        None: false
+    }
+    const any = ShowCount() > 0
+    const shown = openedShow() != ""
+    const queued = QueueCount() > 0
+    const needEpisode = ["play-pause", "skip-back", "skip-forward", "stop", "faster", "slower", "normal-speed", "sleep-timer"]
+    for name in needEpisode { w.window.EnableCommand(name, has) }
+    enable("chapters", chapters)
+    enable("chapter-prev", chapters)
+    enable("chapter-next", chapters)
+    enable("queue-next", queued)
+    enable("queue-clear", queued)
+    enable("cancel-sleep", SleepActive())
+    enable("back", section() == "show")
+    enable("mark-all", shown)
+    enable("unsubscribe", shown)
+    enable("show-settings", shown || has)
+    enable("export", any)
+    enable("refresh", any && !isRefreshing())
+}
+
+fn syncEffectCommands() void {
+    const w = parts() else { return }
+    w.window.SetToggle("trim-silence", TrimDefault())
+    w.window.SetToggle("voice-boost", BoostDefault())
+}
+
+fn addCommands(window sinty.AppWindow) void {
+    window.AddCommand("add", fn() void { AddPodcast() })
+    window.AddCommand("import", fn() void { ImportOpml() })
+    window.AddCommand("export", fn() void { ExportOpml() })
+    window.AddCommand("find", fn() void { focusSearch() })
+    window.AddCommand("refresh", fn() void {
+        const url = if section() == "show" { openedShow() } else { "" }
+        if url != "" { RefreshShow(url) } else { RefreshAll(false) }
+    })
+    window.AddCommand("back", fn() void { goBack() })
+    window.AddCommand("mark-all", fn() void {
+        const url = openedShow()
+        if url != "" { MarkAllPlayed(url) }
+    })
+    window.AddCommand("unsubscribe", fn() void {
+        const url = openedShow()
+        if url != "" { ConfirmUnsubscribe(url) }
+    })
+    window.AddCommand("go-shows", fn() void { GoTo("shows") })
+    window.AddCommand("go-new", fn() void { GoTo("new") })
+    window.AddCommand("go-progress", fn() void { GoTo("progress") })
+    window.AddCommand("go-downloads", fn() void { GoTo("downloads") })
+    window.AddCommand("go-discover", fn() void { GoTo("discover") })
+    window.AddCommand("go-queue", fn() void { GoTo("queue") })
+    window.AddCommand("close", fn() void capture(window) { window.Window.Close() })
+    window.AddCommand("toggle-sidebar", fn() void capture(window) { window.SetSidebarVisible(!window.SidebarVisible()) })
+    window.AddCommand("show-settings", fn() void {
+        const url = settingsTarget()
+        if url != "" { ShowSettings(url) }
+    })
+    addPlaybackCommands(window)
+    addEffectCommands(window)
+}
+
+fn settingsTarget() String {
+    const url = openedShow()
+    if url != "" return url
+    match CurrentShow() {
+        Some(show): text.Copy(show.FeedUrl)
+        None: ""
+    }
+}
+
+fn addPlaybackCommands(window sinty.AppWindow) void {
+    window.AddCommand("play-pause", fn() void { if HasEpisode() { TogglePlayer() } })
+    window.AddCommand("skip-back", fn() void { SkipPlayer(-SkipBack()) })
+    window.AddCommand("skip-forward", fn() void { SkipPlayer(SkipForward()) })
+    window.AddCommand("faster", fn() void { stepRate(1) })
+    window.AddCommand("slower", fn() void { stepRate(-1) })
+    window.AddCommand("stop", fn() void { StopPlayback() })
+    window.AddCommand("normal-speed", fn() void {
+        if !HasEpisode() return
+        chooseRate(1.0)
+        showToast(i18n.Fill1(tr("Speed %s"), podcasts.SpeedText(PlayerRate())), 3)
+    })
+    window.AddCommand("chapters", fn() void { OpenChaptersMenu() })
+    window.AddCommand("queue-next", fn() void {
+        if HasEpisode() { savePosition() }
+        discard playNextInQueue()
+    })
+    window.AddCommand("queue-clear", fn() void { ConfirmClearQueue() })
+    window.AddCommand("chapter-prev", fn() void { stepChapter(-1) })
+    window.AddCommand("chapter-next", fn() void { stepChapter(1) })
+    window.AddCommand("sleep-timer", fn() void { OpenSleepMenu() })
+    window.AddCommand("cancel-sleep", fn() void { CancelSleep() })
+}
+
+fn addEffectCommands(window sinty.AppWindow) void {
+    window.AddToggleCommand("trim-silence", TrimDefault(), fn(on bool) void {
+        SetTrimDefault(on)
+        effectChanged(if TrimDefault() { tr("Trim Silence is on") } else { tr("Trim Silence is off") })
+    })
+    window.AddToggleCommand("voice-boost", BoostDefault(), fn(on bool) void {
+        SetBoostDefault(on)
+        effectChanged(if BoostDefault() { tr("Voice Boost is on") } else { tr("Voice Boost is off") })
+    })
+}
+
+fn effectChanged(told String) void {
+    syncEffectCommands()
+    if !HasSettings() { applyShowSettings(false) }
+    showToast(told, 3)
+}
+
+fn focusSearch() void {
+    const w = parts() else { return }
+    w.search.GrabFocusEntry()
+}
+
+fn addKeys(window sinty.AppWindow) void {
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(key u32, code u32, modifiers u32) bool {
+        discard code
+        pressKey(key, modifiers)
+    })
+    window.Window.AddController(keys)
+}
+
+fn pressKey(key u32, modifiers u32) bool {
+    const w = parts() else { return false }
+    var typing = false
+    var onButton = false
+    match w.window.Window.GetFocus() {
+        Some(focus): {
+            typing = focus.AsEditable().IsSome()
+            onButton = focus.AsButton().IsSome()
+        }
+        None: {}
+    }
+    const held = (modifiers & (sit.ModifierTypeControlMask() | sit.ModifierTypeAltMask() | sit.ModifierTypeShiftMask())) != 0
+    if key == 0x20 && !held && HasEpisode() && !typing && !onButton {
+        TogglePlayer()
+        return true
+    }
+    if key == sit.KeyEscape() && section() == "show" && !typing {
+        goBack()
+        return true
+    }
+    false
+}
+
+/// Packs the place shown for a move to another device.
+fn SavePodcastsWindow() sinty.Variant {
+    var data = sinty.NewVariantBuilder("a{sv}")
+    const w = parts() else { return data.End() }
+    data.AddEntry("section", sinty.VariantText(section()))
+    data.AddEntry("show", sinty.VariantText(openedShow()))
+    data.AddEntry("query", sinty.VariantText(w.search.Text()))
+    data.AddEntry("last-search", sinty.VariantText(lastSearch()))
+    data.AddEntry("limit", sinty.VariantInt32(ui.With(fn(state windowState) i32 { state.limit })))
+    data.End()
+}
+
+fn savedNumber(data sinty.Variant, key String, fallback i32) i32 {
+    match data.Lookup(key) {
+        Some(found): if found.Is("i") { found.Int32() } else { fallback }
+        None: fallback
+    }
+}
+
+/// Goes back to the place another device had.
+fn RestorePodcastsWindow(data sinty.Variant) void {
+    const w = parts() else { return }
+    const wanted = data.LookupText("section", "shows")
+    const url = data.LookupText("show", "")
+    if wanted == "show" && url != "" && HasShow(url) {
+        setPlace("show", url)
+    } else {
+        if ui.With(fn(state windowState) bool capture(wanted) { state.navigation.Has(wanted) }) { setPlace(wanted, "") }
+    }
+    const last = data.LookupText("last-search", "")
+    ui.Edit(fn(&state windowState) void capture(last) { state.lastSearch = text.Copy(last) })
+    const typed = data.LookupText("query", "")
+    setQuery(if section() == "discover" { "" } else { texts.Lower(texts.Trim(typed)) })
+    w.search.SetText(typed)
+    setLimit(savedNumber(data, "limit", 60))
+    rebuild()
+}
+
+/// Goes on with the episode another device was playing.
+fn ResumePlayback(model sinty.Variant) void {
+    const id = podcasts.EpisodeId { Show = model.LookupText("show", "") Key = model.LookupText("episode", "") }
+    const position = savedNumber(model, "position", 0)
+    const playing = model.LookupBool("playing", false)
+    const rate = match model.Lookup("rate") {
+        Some(found): if found.Is("d") { found.Double() } else { PlayerRate() }
+        None: PlayerRate()
+    }
+    if id.Key == "" || FindEpisode(id).IsNone() {
+        if HasEpisode() { StopPlayback() }
+        return
+    }
+    if IsCurrent(id) {
+        const apart = PlayerPosition() - position
+        if apart > 1 || apart < -1 { SeekTo(position) }
+        if PlayerPlaying() != playing { TogglePlayer() }
+    } else {
+        EditEpisode(id, fn(&episode podcasts.Episode) void { episode.Played = false })
+        SetPosition(id, position)
+        startEpisode(id, playing)
+    }
+    if !IsCurrent(id) return
+    const now = PlayerRate()
+    if now - rate > 0.001 || rate - now > 0.001 { ChangeRate(rate) }
+    match model.Lookup("sleep") {
+        Some(timer): { if timer.Is("(ix)") { resumeSleep(timer.At(0).Int32(), timer.At(1).Int64()) } }
+        None: {}
+    }
+}
+
+fn resumeSleep(number i32, left i64) void {
+    const mode = podcasts.SleepModeOf(number)
+    match mode {
+        Off: { CancelSleep() }
+        Minutes: { StartSleepFor(left) }
+        EndOfEpisode: { if CurrentSleepMode() != mode { StartSleepAtEpisodeEnd() } }
+        EndOfChapter: {
+            const chapters = match CurrentEpisode() {
+                Some(episode): episode.Chapters.Len() > 0
+                None: false
+            }
+            if CurrentSleepMode() != mode && chapters { StartSleepAtChapterEnd() }
+        }
+    }
+}

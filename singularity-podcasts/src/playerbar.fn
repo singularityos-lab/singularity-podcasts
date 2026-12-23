@@ -1,0 +1,266 @@
+package main
+
+import podcasts
+import sinty
+import sinty.i18n as i18n
+import sit
+import std.text
+
+/// The widgets of the bar under the pages.
+struct playerBar {
+    root sit.Box
+    art ArtworkView
+    title sit.Label
+    subtitle sit.Label
+    play sit.Button
+    spinner sit.Spinner
+    scale sit.Scale
+    elapsed sit.Label
+    left sit.Label
+    speed sit.Button
+    chapters sit.Button
+    sleep sit.Button
+    sleepLabel sit.Label
+}
+
+struct barState {
+    showTitle String
+    seekTimer u32
+    seekValue f64
+    updating bool
+}
+
+@threadlocal
+var bar barState = barState { showTitle = "" seekTimer = 0 seekValue = 0.0 updating = false }
+
+fn roundButton(icon String) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass("flat")
+    button.AddCssClass("podcasts-round")
+    button
+}
+
+fn endLabel(value String, characters i32) sit.Label {
+    const label = sit.NewLabel(value)
+    label.SetXalign(0.0)
+    label.SetEllipsize(.End)
+    if characters > 0 { label.SetMaxWidthChars(characters) }
+    label
+}
+
+fn timeLabel(value String, width i32, align f32) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass("podcasts-player-time")
+    label.SetWidthChars(width)
+    label.SetXalign(align)
+    label
+}
+
+fn newPlayerBar() playerBar {
+    const root = sit.NewBox(.Horizontal, 16)
+    root.AddCssClass("podcasts-player")
+
+    const info = sit.NewBox(.Horizontal, 10)
+    info.SetSizeRequest(260, -1)
+    const art = NewArtworkView(48, 8, true)
+    art.Widget.Widget.SetValign(.Center)
+    art.Widget.Widget.SetHalign(.Start)
+    info.Append(art.Widget.Widget)
+    const lines = sit.NewBox(.Vertical, 2)
+    lines.SetValign(.Center)
+    lines.SetHexpand(true)
+    const title = endLabel("", 28)
+    title.AddCssClass("podcasts-player-title")
+    lines.Append(title)
+    const subtitle = endLabel("", 30)
+    subtitle.AddCssClass("dim-label")
+    subtitle.AddCssClass("caption")
+    lines.Append(subtitle)
+    info.Append(lines)
+    const click = sit.NewGestureClick()
+    discard click.OnReleased(fn(presses i32, x f64, y f64) void {
+        discard presses
+        discard x
+        discard y
+        match CurrentEpisode() {
+            Some(episode): { ShowDetails(episode) }
+            None: {}
+        }
+    })
+    info.AddController(click)
+    root.Append(info)
+
+    const center = sit.NewBox(.Vertical, 2)
+    center.SetHexpand(true)
+    center.SetValign(.Center)
+    const controls = sit.NewBox(.Horizontal, 10)
+    controls.SetHalign(.Center)
+    const back = roundButton("media-seek-backward-symbolic")
+    back.SetTooltipText(i18n.Fill1(tr("Back %d Seconds"), wholeText(SkipBack())))
+    discard back.OnClicked(fn() void { SkipPlayer(-SkipBack()) })
+    controls.Append(back)
+    const playBox = sit.NewOverlay()
+    const play = sit.NewButtonFromIconName("media-playback-start-symbolic")
+    play.AddCssClass("podcasts-play")
+    discard play.OnClicked(fn() void { TogglePlayer() })
+    playBox.SetChild(play)
+    const spinner = sit.NewSpinner()
+    spinner.SetCanTarget(false)
+    spinner.SetHalign(.Center)
+    spinner.SetValign(.Center)
+    spinner.SetSizeRequest(42, 42)
+    playBox.AddOverlay(spinner)
+    controls.Append(playBox)
+    const forward = roundButton("media-seek-forward-symbolic")
+    forward.SetTooltipText(i18n.Fill1(tr("Forward %d Seconds"), wholeText(SkipForward())))
+    discard forward.OnClicked(fn() void { SkipPlayer(SkipForward()) })
+    controls.Append(forward)
+    center.Append(controls)
+    const seekRow = sit.NewBox(.Horizontal, 8)
+    const elapsed = timeLabel("0:00", 7, 1.0)
+    seekRow.Append(elapsed)
+    const scale = sit.NewScaleWithRange(.Horizontal, 0.0, 1.0, 1.0)
+    scale.SetDrawValue(false)
+    scale.SetHexpand(true)
+    scale.SetTooltipText(tr("Position"))
+    discard scale.OnChangeValue(fn(kind sit.ScrollType, value f64) bool capture(elapsed) {
+        discard kind
+        if bar.With(fn(state barState) bool { state.updating }) return false
+        scheduleSeek(value)
+        elapsed.SetLabel(podcasts.Clock(i64.From(sinty.TruncateToInt(value))))
+        false
+    })
+    seekRow.Append(scale)
+    const left = timeLabel("", 8, 0.0)
+    seekRow.Append(left)
+    center.Append(seekRow)
+    root.Append(center)
+
+    const right = sit.NewBox(.Horizontal, 6)
+    right.SetValign(.Center)
+    const speed = sit.NewButtonWithLabel(podcasts.SpeedText(PlayerRate()))
+    speed.AddCssClass("flat")
+    speed.AddCssClass("podcasts-speed")
+    speed.SetTooltipText(tr("Playback Speed"))
+    discard speed.OnClicked(fn() void { OpenSpeedMenu() })
+    right.Append(speed)
+    const chapters = roundButton("view-list-symbolic")
+    chapters.SetTooltipText(tr("Chapters"))
+    sinty.SetAccessibleLabel(chapters, tr("Chapters"))
+    chapters.SetVisible(false)
+    discard chapters.OnClicked(fn() void { OpenChaptersMenu() })
+    right.Append(chapters)
+    const sleep = sit.NewButton()
+    sleep.AddCssClass("flat")
+    sleep.AddCssClass("podcasts-sleep")
+    const sleepBox = sit.NewBox(.Horizontal, 6)
+    sleepBox.Append(sit.NewImageFromIconName("weather-clear-night-symbolic"))
+    const sleepLabel = sit.NewLabel("")
+    sleepLabel.AddCssClass("podcasts-player-time")
+    sleepLabel.SetVisible(false)
+    sleepBox.Append(sleepLabel)
+    sleep.SetChild(sleepBox)
+    sleep.SetTooltipText(tr("Sleep Timer"))
+    sinty.SetAccessibleLabel(sleep, tr("Sleep Timer"))
+    discard sleep.OnClicked(fn() void { OpenSleepMenu() })
+    right.Append(sleep)
+    const stop = roundButton("media-playback-stop-symbolic")
+    stop.SetTooltipText(tr("Stop"))
+    discard stop.OnClicked(fn() void { StopPlayback() })
+    right.Append(stop)
+    root.Append(right)
+    playerBar {
+        root = root art = art title = title subtitle = subtitle play = play spinner = spinner scale = scale elapsed = elapsed
+        left = left speed = speed chapters = chapters sleep = sleep sleepLabel = sleepLabel
+    }
+}
+
+/// Seeks once the slider rests.
+fn scheduleSeek(value f64) void {
+    cancelSeek()
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 180, fn() bool {
+        const target = bar.Edit(fn(&state barState) f64 {
+            state.seekTimer = 0
+            state.seekValue
+        })
+        SeekTo(sinty.TruncateToInt(target))
+        false
+    })
+    bar.Edit(fn(&state barState) void capture(timer, value) {
+        state.seekTimer = timer
+        state.seekValue = value
+    })
+}
+
+fn cancelSeek() void {
+    const timer = bar.Edit(fn(&state barState) u32 {
+        const running = state.seekTimer
+        state.seekTimer = 0
+        running
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
+}
+
+fn episodeArt(episode podcasts.Episode, show Option<podcasts.Show>) String {
+    if episode.ImageUrl != "" return text.Copy(episode.ImageUrl)
+    match show {
+        Some(found): text.Copy(found.ImageUrl)
+        None: ""
+    }
+}
+
+methods playerBar {
+    /// Shows the loaded episode and what the player does.
+    fn sync(self) void {
+        const episode = CurrentEpisode() else { return }
+        const show = FindShow(episode.ShowUrl)
+        const showTitle = ShowTitle(episode.ShowUrl)
+        self.title.SetLabel(episode.Title)
+        self.title.SetTooltipText(episode.Title)
+        self.subtitle.SetLabel(showTitle)
+        bar.Edit(fn(&state barState) void capture(showTitle) { state.showTitle = text.Copy(showTitle) })
+        self.chapters.SetVisible(episode.Chapters.Len() > 0)
+        self.art.SetUrl(episodeArt(episode, show))
+        const busy = PlayerBusy()
+        self.play.SetIconName(if busy { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" })
+        self.play.SetTooltipText(if busy { tr("Pause") } else { tr("Play") })
+        const loading = PhaseIs(.Loading)
+        self.spinner.SetSpinning(loading)
+        self.spinner.SetVisible(loading)
+        self.speed.SetLabel(podcasts.SpeedText(PlayerRate()))
+        self.tick()
+    }
+
+    /// Shows the chapter that plays, or the show without one.
+    fn setChapter(self, title Option<String>) void {
+        const has = match CurrentEpisode() {
+            Some(episode): episode.Chapters.Len() > 0
+            None: false
+        }
+        self.chapters.SetVisible(has)
+        match title {
+            Some(found): {
+                self.subtitle.SetLabel(found)
+                self.subtitle.SetTooltipText(i18n.Fill1(tr("Chapter: %s"), found))
+            }
+            None: {
+                self.subtitle.SetLabel(bar.With(fn(state barState) String { text.Copy(state.showTitle) }))
+                self.subtitle.SetTooltipText("")
+            }
+        }
+    }
+
+    fn tick(self) void {
+        if !HasEpisode() || bar.With(fn(state barState) bool { state.seekTimer != 0 }) return
+        const position = PlayerPosition()
+        const length = PlayerDuration()
+        bar.Edit(fn(&state barState) void { state.updating = true })
+        self.scale.SetRange(0.0, if length > 1 { f64.From(length) } else { 1.0 })
+        self.scale.SetValue(f64.From(position))
+        self.scale.SetSensitive(length > 0)
+        bar.Edit(fn(&state barState) void { state.updating = false })
+        self.elapsed.SetLabel(podcasts.Clock(i64.From(position)))
+        const left = if length > position { length - position } else { 0 }
+        self.left.SetLabel(if length > 0 { "-" + podcasts.Clock(i64.From(left)) } else { "" })
+    }
+}

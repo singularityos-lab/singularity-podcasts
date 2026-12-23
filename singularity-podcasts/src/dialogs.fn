@@ -1,0 +1,385 @@
+package main
+
+import podcasts
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+fn ShowError(title String, message String) void {
+    const w = parts() else { return }
+    sinty.NewMessageDialog(w.window.Window, title, "dialog-error", message, "").Present()
+}
+
+/// Shows a note over the pages for some seconds, or until the next one with 0.
+fn showToast(message String, seconds u32) void {
+    const w = parts() else { return }
+    w.toast.SetLabel(message)
+    w.toast.SetVisible(true)
+    stopToast()
+    if seconds == 0 return
+    const timer = sit.AddTimeout(sit.PriorityDefault(), seconds * 1000, fn() bool {
+        ui.Edit(fn(&state windowState) void { state.toastTimer = 0 })
+        hideToast()
+        false
+    })
+    ui.Edit(fn(&state windowState) void capture(timer) { state.toastTimer = timer })
+}
+
+fn stopToast() void {
+    const timer = ui.Edit(fn(&state windowState) u32 {
+        const running = state.toastTimer
+        state.toastTimer = 0
+        running
+    })
+    if timer != 0 { discard sit.RemoveSource(timer) }
+}
+
+fn hideToast() void {
+    stopToast()
+    const w = parts() else { return }
+    w.toast.SetVisible(false)
+}
+
+fn newToast() sit.Label {
+    const toast = sit.NewLabel("")
+    toast.AddCssClass("podcasts-toast")
+    toast.SetHalign(.Center)
+    toast.SetValign(.End)
+    toast.SetMarginBottom(20)
+    toast.SetCanTarget(false)
+    toast.SetWrap(true)
+    toast.SetMaxWidthChars(60)
+    toast.SetVisible(false)
+    toast
+}
+
+/// The facts of an episode under its title.
+fn episodeFacts(episode podcasts.Episode) String {
+    var facts = texts.NewList()
+    if HasShow(episode.ShowUrl) { facts.Append(ShowTitle(episode.ShowUrl)) }
+    const day = podcasts.DateText(episode.Published)
+    if day != "" { facts.Append($day) }
+    if episode.Duration > 0 { facts.Append(podcasts.LengthText(episode.Duration)) }
+    if episode.Size > 0 {
+        const size = u64.From(episode.Size) else { 0 }
+        facts.Append(gio.FormatSize(size))
+    }
+    if episode.Played {
+        facts.Append(tr("Played"))
+    } else {
+        if episode.InProgress() { facts.Append(podcasts.RemainingText(episode.Remaining())) }
+    }
+    texts.Join(facts, " · ")
+}
+
+fn scrollArea(child sit.Widget, height i32) sit.ScrolledWindow {
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetPropagateNaturalHeight(true)
+    scroll.SetMaxContentHeight(height)
+    scroll.SetChild(child)
+    scroll
+}
+
+/// The parts of the details that show the chapters.
+struct chapterPane {
+    dialog sinty.ConfirmDialog
+    group sinty.PreferencesGroup
+    scroll sit.ScrolledWindow
+    about sit.ScrolledWindow
+}
+
+/// Opens the details of an episode.
+fn ShowDetails(shown podcasts.Episode) void {
+    const w = parts() else { return }
+    const id = shown.Id()
+    const known = FindEpisode(id)
+    const episode = match known {
+        Some(found): found
+        None: shown.Clone()
+    }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, episode.Title, "", "",
+        playLabel(IsCurrent(id) && PlayerBusy(), episode.InProgress()), .Suggested)
+    dialog.Dialog.Window.SetDefaultSize(560, 0)
+    const loading = IsDownloading(id)
+    if loading { dialog.SetSecondary(tr("Cancel Download"), .Default) }
+    if !loading && episode.IsDownloaded() { dialog.SetSecondary(tr("Delete Download"), .Destructive) }
+    if !loading && !episode.IsDownloaded() { dialog.SetSecondary(tr("Download"), .Default) }
+    const facts = sit.NewLabel(episodeFacts(episode))
+    facts.AddCssClass("dim-label")
+    facts.SetWrap(true)
+    facts.SetJustify(.Center)
+    dialog.CustomArea().Append(facts)
+    const about = sit.NewLabel(if episode.Description != "" { text.Copy(episode.Description) } else {
+        tr("This episode has no description.")
+    })
+    about.SetWrap(true)
+    about.SetWrapMode(.WordChar)
+    about.SetXalign(0.0)
+    about.SetSelectable(true)
+    about.SetMaxWidthChars(60)
+    about.AddCssClass("podcasts-description")
+    const aboutScroll = scrollArea(about, 340)
+    dialog.CustomArea().Append(aboutScroll)
+    const group = sinty.NewPreferencesGroup(tr("Chapters"))
+    const chapterScroll = scrollArea(group.Root, 260)
+    chapterScroll.SetVisible(false)
+    dialog.CustomArea().Append(chapterScroll)
+    const pane = chapterPane { dialog = dialog group = group scroll = chapterScroll about = aboutScroll }
+    if episode.Chapters.Len() > 0 {
+        fillChapters(pane, id)
+    } else {
+        if canLoadChapters(episode) {
+            const wanted = id.Clone()
+            loadChapters(id, fn() void capture(pane, $wanted) { if pane.group.Root.IsAlive() { fillChapters(pane, wanted) } })
+        }
+    }
+    if episode.Link != "" {
+        const link = text.Copy(episode.Link)
+        const web = sit.NewButtonWithLabel(tr("Open Episode Page"))
+        web.AddCssClass("flat")
+        web.SetHalign(.Center)
+        discard web.OnClicked(fn() void capture($link) { openLink(link) })
+        dialog.CustomArea().Append(web)
+    }
+    const answered = episode.Clone()
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture($answered) {
+        match answer {
+            Primary: { PlayEpisode(answered) }
+            Secondary: { switchDownload(answered) }
+            _: {}
+        }
+    })
+    dialog.Present()
+}
+
+fn switchDownload(episode podcasts.Episode) void {
+    const id = episode.Id()
+    if IsDownloading(id) {
+        CancelDownload(id)
+        return
+    }
+    const now = FindEpisode(id) else { return }
+    if now.IsDownloaded() { DeleteDownload(id) } else { BeginDownload(now) }
+}
+
+fn fillChapters(pane chapterPane, id podcasts.EpisodeId) void {
+    const episode = FindEpisode(id) else { return }
+    pane.group.Clear()
+    episode.Chapters.Each(fn(at i32, chapter podcasts.Chapter) void capture(pane, id) {
+        discard at
+        const start = chapter.Start
+        const row = sinty.NewActionRow(chapter.Title, podcasts.Clock(i64.From(sinty.TruncateToInt(start))))
+        const played = id.Clone()
+        const dialog = pane.dialog
+        row.OnActivated(fn() void capture($played, start, dialog) {
+            dialog.CloseDialog()
+            PlayAt(played, start)
+        })
+        pane.group.AddRow(row.Row)
+    })
+    const count = episode.Chapters.Len()
+    pane.scroll.SetVisible(count > 0)
+    if count == 0 return
+    pane.about.SetMaxContentHeight(160)
+    pane.about.SetMinContentHeight(60)
+    const height = count * 58 + 44
+    pane.scroll.SetMinContentHeight(if height < 260 { height } else { 260 })
+}
+
+fn ConfirmUnsubscribe(url String) void {
+    const w = parts() else { return }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, i18n.Fill1(tr("Unsubscribe from %s?"), ShowTitle(url)), "",
+        tr("Removes the show, its progress and its downloads."), tr("Unsubscribe"), .Destructive)
+    const dropped = text.Copy(url)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture($dropped) { if answer == .Primary { unsubscribe(dropped) } })
+    dialog.Present()
+}
+
+fn unsubscribe(url String) void {
+    match CurrentEpisode() {
+        Some(episode): { if episode.ShowUrl == url { StopPlayback() } }
+        None: {}
+    }
+    ActiveDownloads().Each(fn(at i32, episode podcasts.Episode) void capture(url) {
+        discard at
+        if text.Equal(episode.ShowUrl, url) { CancelDownload(episode.Id()) }
+    })
+    if openedShow() == url { setPlace("shows", "") }
+    RemoveShow(url)
+}
+
+fn ConfirmClearQueue() void {
+    const w = parts() else { return }
+    if QueueCount() == 0 return
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Clear Up Next?"), "edit-clear-all-symbolic",
+        tr("Empties Up Next. Episodes stay in their shows."), tr("Clear"), .Destructive)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void { if answer == .Primary { ClearQueue() } })
+    dialog.Present()
+}
+
+/// Asks for a feed address or a name to search.
+fn AddPodcast() void {
+    const w = parts() else { return }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Add Podcast"), "", tr("A feed address or a show name."),
+        tr("Add"), .Suggested)
+    dialog.Dialog.Window.SetDefaultSize(440, 0)
+    const group = sinty.NewPreferencesGroup(tr("Podcast"))
+    const entry = sinty.NewEntryRow(tr("Feed Address or Show Name"), "")
+    group.AddRow(entry.Row)
+    dialog.CustomArea().Append(group.Root)
+    const hint = sit.NewLabel("")
+    hint.AddCssClass("dim-label")
+    hint.AddCssClass("caption")
+    hint.SetWrap(true)
+    hint.SetMaxWidthChars(44)
+    dialog.CustomArea().Append(hint)
+    dialog.SetPrimarySensitive(false)
+    entry.OnChanged(fn() void capture(dialog, entry, hint) {
+        const typed = texts.Trim(entry.Text())
+        dialog.SetPrimarySensitive(typed != "")
+        hint.SetLabel(addHint(typed))
+    })
+    entry.OnEntryActivated(fn() void capture(dialog, entry) {
+        const typed = texts.Trim(entry.Text())
+        if typed == "" return
+        dialog.CloseDialog()
+        addTyped(typed)
+    })
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture(entry) {
+        if answer != .Primary return
+        const typed = texts.Trim(entry.Text())
+        if typed != "" { addTyped(typed) }
+    })
+    dialog.Present()
+    discard entry.GrabFocus()
+}
+
+fn addHint(typed String) String {
+    if typed == "" return ""
+    if podcasts.LooksLikeUrl(typed) return i18n.Fill1(tr("Subscribes to the feed at %s"), podcasts.NormalizeUrl(typed))
+    i18n.Fill1(tr("Searches the podcast directory for “%s”"), typed)
+}
+
+fn addTyped(typed String) void {
+    if podcasts.LooksLikeUrl(typed) {
+        Subscribe(podcasts.NormalizeUrl(typed), true)
+        return
+    }
+    GoTo("discover")
+    setSearchText(typed)
+    runDiscover(typed, true)
+}
+
+/// What the playback settings of a show hold until they are saved.
+struct showDraft {
+    speed f64
+    trim i32
+    boost i32
+}
+
+@threadlocal
+var draft showDraft = showDraft { speed = 0.0 trim = -1 boost = -1 }
+
+fn option(id String, label String) sinty.AppSettingOption {
+    sinty.AppSettingOption { Id = text.Copy(id) Label = text.Copy(label) Subtitle = "" }
+}
+
+fn rateId(rate f64) String { reals.Fixed(rate, 2) }
+
+fn toggleChoice(title String, on bool, value i32, $done fn(i32) void) sinty.SelectionRow {
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(option("default", if on { tr("Default (On)") } else { tr("Default (Off)") }))
+    options.Push(option("on", tr("On")))
+    options.Push(option("off", tr("Off")))
+    const chosen = if value == 1 { "on" } else { "off" }
+    const row = sinty.NewOptionsSelectionRow(title, options, if value < 0 { "default" } else { chosen })
+    row.OnSelected(fn(id String) void capture(row, $done) {
+        row.SetCurrentValue(id)
+        row.Expander.SetExpanded(false)
+        if id == "default" {
+            done(-1)
+            return
+        }
+        done(if id == "on" { 1 } else { 0 })
+    })
+    row
+}
+
+/// Opens the playback settings of a show.
+fn ShowSettings(url String) void {
+    const w = parts() else { return }
+    const show = FindShow(url) else { return }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Playback Settings"), "", show.Title, tr("Save"), .Suggested)
+    dialog.Dialog.Window.SetDefaultSize(440, 0)
+    const group = sinty.NewDescribedPreferencesGroup(tr("Playback"),
+        tr("Default follows the Podcasts settings. Trim Silence plays the show in mono."))
+    const speed = show.Speed
+    const trim = show.TrimSilence
+    const boost = show.VoiceBoost
+    draft.Edit(fn(&state showDraft) void capture(speed, trim, boost) {
+        state.speed = speed
+        state.trim = trim
+        state.boost = boost
+    })
+    var options = col.NewVec<sinty.AppSettingOption>()
+    options.Push(option("default", i18n.Fill1(tr("Default (%s)"), podcasts.SpeedText(DefaultRate()))))
+    const rates = PlayerRates()
+    for rate in rates { options.Push(option(rateId(rate), podcasts.SpeedText(rate))) }
+    const speedRow = sinty.NewOptionsSelectionRow(tr("Speed"), options, if speed > 0.0 { rateId(speed) } else { "default" })
+    speedRow.OnSelected(fn(id String) void capture(speedRow) {
+        speedRow.SetCurrentValue(id)
+        speedRow.Expander.SetExpanded(false)
+        const rate = reals.Scan(id).Value
+        draft.Edit(fn(&state showDraft) void capture(rate) { state.speed = rate })
+    })
+    group.AddRow(speedRow.Row())
+    group.AddRow(toggleChoice(tr("Trim Silence"), TrimDefault(), trim, fn(value i32) void {
+        draft.Edit(fn(&state showDraft) void capture(value) { state.trim = value })
+    }).Row())
+    group.AddRow(toggleChoice(tr("Voice Boost"), BoostDefault(), boost, fn(value i32) void {
+        draft.Edit(fn(&state showDraft) void capture(value) { state.boost = value })
+    }).Row())
+    dialog.CustomArea().Append(group.Root)
+    const saved = text.Copy(url)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture($saved, speed) { if answer == .Primary { saveSettings(saved, speed) } })
+    dialog.Present()
+}
+
+fn saveSettings(url String, before f64) void {
+    const chosen = draft.With(fn(state showDraft) showDraft { showDraft { speed = state.speed trim = state.trim boost = state.boost } })
+    const changed = chosen.speed != before
+    EditShow(url, fn(&show podcasts.Show) void capture(chosen) {
+        show.Speed = chosen.speed
+        show.TrimSilence = chosen.trim
+        show.VoiceBoost = chosen.boost
+    })
+    SaveLibrary()
+    match CurrentEpisode() {
+        Some(episode): { if episode.ShowUrl == url { applyShowSettings(changed) } }
+        None: {}
+    }
+}
+
+fn chooseSleep() void {
+    const w = parts() else { return }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Sleep Timer"), "",
+        tr("Playback fades out over the last 30 seconds and then stops."), tr("Start"), .Suggested)
+    dialog.Dialog.Window.SetDefaultSize(380, 0)
+    const group = sinty.NewPreferencesGroup(tr("Stop After"))
+    const row = sinty.NewSpinRow(tr("Minutes"), "", 1.0, 720.0, 5.0, f64.From(CustomSleep()))
+    group.AddRow(row.Row)
+    dialog.CustomArea().Append(group.Root)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture(row) {
+        if answer != .Primary return
+        const minutes = sinty.TruncateToInt(row.Spin.GetValue())
+        KeepCustomSleep(minutes)
+        StartSleep(minutes)
+    })
+    dialog.Present()
+}
