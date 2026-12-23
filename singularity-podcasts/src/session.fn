@@ -329,20 +329,21 @@ fn SaveSoon() void {
     session.Edit(fn(&state sessionState) void capture(timer) { state.saveTimer = timer })
 }
 
-fn LibraryChanged() void { tell(.Library) }
+fn LibraryChanged() void {
+    pruneQueue()
+    tell(.Library)
+}
 
 /// Subscribes to a show, saves and tells.
 fn AddShow(show podcasts.Show) void {
     session.Edit(fn(&state sessionState) void capture(show) { state.library.AddShow(show.Clone()) })
-    pruneQueue()
-    tell(.Library)
+    LibraryChanged()
 }
 
 /// Drops a show with its downloads, saves and tells.
 fn RemoveShow(url String) void {
     session.Edit(fn(&state sessionState) void capture(url) { state.library.RemoveShow(url) })
-    pruneQueue()
-    tell(.Library)
+    LibraryChanged()
 }
 
 fn pruneQueue() void {

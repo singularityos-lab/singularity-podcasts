@@ -546,6 +546,9 @@ fn renderQueue() void {
     w.queue.stack.SetVisibleChildName(if episodes.Len() == 0 { "empty" } else { "list" })
 }
 
+/// The type of a dragged row of the queue, which stays inside the app.
+fn queueContent() String { "PodcastsQueuePlace" }
+
 fn newQueueRow(episode podcasts.Episode, index i32) sit.ListBoxRow {
     const made = newEpisodeRow(episode, true)
     const row = made.row
@@ -566,7 +569,7 @@ fn newQueueRow(episode podcasts.Episode, index i32) sit.ListBoxRow {
     discard drag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture(index) {
         discard x
         discard y
-        .Some(sit.NewContentProviderForValue(sit.ContentValueOfString(wholeText(index))))
+        .Some(sit.NewContentProviderForValue(sit.ContentValueOfObject(queueContent(), u64.From(index + 1))))
     })
     discard drag.OnDragBegin(fn(started sit.Drag) void capture(drag, row) {
         discard started
@@ -579,15 +582,16 @@ fn newQueueRow(episode podcasts.Episode, index i32) sit.ListBoxRow {
         row.RemoveCssClass("podcasts-dragging")
     })
     row.AddController(drag)
-    const target = sit.NewDropTarget(sit.ContentTypeString(), sit.DragActionMove())
+    const target = sit.NewDropTarget(queueContent(), sit.DragActionMove())
     discard target.OnDrop(fn(value sit.ContentValue, x f64, y f64) bool capture(row, index) {
         discard x
-        const start = sinty.ParseInt(value.GetString())
+        const place = i32.From(value.GetHandle()) else { return false }
+        const start = place - 1
         const middle = f64.From(row.GetHeight() / 2)
-        var place = index
-        if start < index && y < middle { place -= 1 }
-        if start > index && y > middle { place += 1 }
-        MoveQueued(start, place)
+        var wanted = index
+        if start < index && y < middle { wanted -= 1 }
+        if start > index && y > middle { wanted += 1 }
+        MoveQueued(start, wanted)
     })
     row.AddController(target)
     row

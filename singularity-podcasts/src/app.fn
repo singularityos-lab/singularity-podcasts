@@ -96,14 +96,7 @@ struct podcastsApp implements sinty.AppState<podcastsApp> {
 
     fn Shutdown(&self) void {
         discard self.host
-        CancelDownloads()
-        KeepPosition()
-        SaveLibrary()
-        CancelSleep()
-        SaveState()
         StopSession()
-        ReleasePlayer()
-        StopMpris()
     }
 
     fn SaveModel(&self) sinty.Variant {

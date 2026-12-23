@@ -45,9 +45,6 @@ if get_option('legacy_vala')
     install: true,
     install_dir: get_option('libdir') / 'singularity' / 'widgets'
   )
-  install_data('widget/dev.sinty.podcasts.new-episodes.widget',
-    install_dir: get_option('datadir') / 'singularity' / 'widgets'
-  )
 
   podcasts_test = executable('podcasts-test',
     core_sources + files('legacy/src/effects.vala', 'legacy/podcasts_test.vala'),
@@ -75,6 +72,35 @@ else
     install_dir: get_option('bindir')
   )
 endif
+
+foundation_widget = get_option('foundation_widget')
+
+if not get_option('legacy_vala') and foundation_widget == ''
+  widget_bundle = custom_target('widget-bundle',
+    output: 'widget-bundle',
+    command: [find_program('foundationc'), 'build-library', meson.current_source_dir() / 'widget',
+              '--backend', 'llvm', '--kind', 'shared', '-o', '@OUTPUT@'],
+    build_always_stale: true
+  )
+  custom_target('widget-module',
+    input: widget_bundle,
+    output: 'libsingularity-podcasts-widget.so',
+    command: ['cp', '@INPUT@' / 'lib' / 'libsingularity_podcasts_widget.so', '@OUTPUT@'],
+    build_by_default: true,
+    install: true,
+    install_dir: get_option('libdir') / 'singularity' / 'widgets'
+  )
+elif not get_option('legacy_vala')
+  install_data(foundation_widget,
+    rename: 'libsingularity-podcasts-widget.so',
+    install_mode: 'rwxr-xr-x',
+    install_dir: get_option('libdir') / 'singularity' / 'widgets'
+  )
+endif
+
+install_data('widget/dev.sinty.podcasts.new-episodes.widget',
+  install_dir: get_option('datadir') / 'singularity' / 'widgets'
+)
 
 install_data('data/dev.sinty.podcasts.desktop',
   install_dir: get_option('datadir') / 'applications'
