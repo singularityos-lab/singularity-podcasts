@@ -12,7 +12,9 @@ import texts
 
 fn ShowError(title String, message String) void {
     const w = parts() else { return }
-    sinty.NewMessageDialog(w.window.Window, title, "dialog-error", message, "").Present()
+    const dialog = sinty.NewMessageDialog(w.window.Window, title, "dialog-error", message, "")
+    dialog.Dialog.Window.SetModal(true)
+    dialog.Present()
 }
 
 /// Shows a note over the pages for some seconds, or until the next one with 0.
@@ -105,6 +107,7 @@ fn ShowDetails(shown podcasts.Episode) void {
     }
     const dialog = sinty.NewConfirmDialog(w.window.Window, episode.Title, "", "",
         playLabel(IsCurrent(id) && PlayerBusy(), episode.InProgress()), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
     dialog.Dialog.Window.SetDefaultSize(560, 0)
     const loading = IsDownloading(id)
     if loading { dialog.SetSecondary(tr("Cancel Download"), .Default) }
@@ -196,6 +199,7 @@ fn ConfirmUnsubscribe(url String) void {
     const w = parts() else { return }
     const dialog = sinty.NewConfirmDialog(w.window.Window, i18n.Fill1(tr("Unsubscribe from %s?"), ShowTitle(url)), "",
         tr("Removes the show, its progress and its downloads."), tr("Unsubscribe"), .Destructive)
+    dialog.Dialog.Window.SetModal(true)
     const dropped = text.Copy(url)
     dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture($dropped) { if answer == .Primary { unsubscribe(dropped) } })
     dialog.Present()
@@ -219,6 +223,7 @@ fn ConfirmClearQueue() void {
     if QueueCount() == 0 return
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Clear Up Next?"), "edit-clear-all-symbolic",
         tr("Empties Up Next. Episodes stay in their shows."), tr("Clear"), .Destructive)
+    dialog.Dialog.Window.SetModal(true)
     dialog.OnResponse(fn(answer sinty.ConfirmResponse) void { if answer == .Primary { ClearQueue() } })
     dialog.Present()
 }
@@ -228,6 +233,7 @@ fn AddPodcast() void {
     const w = parts() else { return }
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Add Podcast"), "", tr("A feed address or a show name."),
         tr("Add"), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
     dialog.Dialog.Window.SetDefaultSize(440, 0)
     const group = sinty.NewPreferencesGroup(tr("Podcast"))
     const entry = sinty.NewEntryRow(tr("Feed Address or Show Name"), "")
@@ -316,6 +322,7 @@ fn ShowSettings(url String) void {
     const w = parts() else { return }
     const show = FindShow(url) else { return }
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Playback Settings"), "", show.Title, tr("Save"), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
     dialog.Dialog.Window.SetDefaultSize(440, 0)
     const group = sinty.NewDescribedPreferencesGroup(tr("Playback"),
         tr("Default follows the Podcasts settings. Trim Silence plays the show in mono."))
@@ -370,6 +377,7 @@ fn chooseSleep() void {
     const w = parts() else { return }
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Sleep Timer"), "",
         tr("Playback fades out over the last 30 seconds and then stops."), tr("Start"), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
     dialog.Dialog.Window.SetDefaultSize(380, 0)
     const group = sinty.NewPreferencesGroup(tr("Stop After"))
     const row = sinty.NewSpinRow(tr("Minutes"), "", 1.0, 720.0, 5.0, f64.From(CustomSleep()))
