@@ -569,7 +569,8 @@ fn newQueueRow(episode podcasts.Episode, index i32) sit.ListBoxRow {
     discard drag.OnPrepare(fn(x f64, y f64) Option<sit.ContentProvider> capture(index) {
         discard x
         discard y
-        .Some(sit.NewContentProviderForValue(sit.ContentValueOfObject(queueContent(), u64.From(index + 1))))
+        const place = u64.From(index + 1) else { return .None }
+        .Some(sit.NewContentProviderForValue(sit.ContentValueOfObject(queueContent(), place)))
     })
     discard drag.OnDragBegin(fn(started sit.Drag) void capture(drag, row) {
         discard started

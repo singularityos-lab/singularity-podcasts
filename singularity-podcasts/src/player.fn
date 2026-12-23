@@ -426,7 +426,8 @@ fn PlayerDuration() i32 {
     if !isPrerolled() return known
     const element = playbin() else { return known }
     const length = element.Duration() else { return known }
-    if length > 0 { seconds(length) } else { known }
+    const result = if length > 0 { seconds(length) } else { known }
+    result
 }
 
 /// Goes to a second of the episode.
