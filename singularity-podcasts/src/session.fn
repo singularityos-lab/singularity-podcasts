@@ -46,6 +46,14 @@ struct sessionState {
     held bool
     saveTimer u32
     listeners col.Vec<sinty.Callback<SessionChange>>
+
+    /// Drops the queued episodes the library lost; false when none was.
+    fn prune(&self) bool {
+        var queue = replace self.queue with podcasts.OpenQueue("")
+        const dropped = queue.Prune(self.library)
+        self.queue = queue
+        dropped
+    }
 }
 
 @threadlocal
@@ -82,7 +90,7 @@ fn StartSession(host sinty.AppHost) void {
             None: {}
         }
         state.settings = replace settings with .None
-        discard state.queue.Prune(state.library)
+        discard state.prune()
     })
     OpenArtwork()
     OpenPlayer()
@@ -347,7 +355,7 @@ fn RemoveShow(url String) void {
 }
 
 fn pruneQueue() void {
-    const dropped = session.Edit(fn(&state sessionState) bool { state.queue.Prune(state.library) })
+    const dropped = session.Edit(fn(&state sessionState) bool { state.prune() })
     if dropped { tell(.Queue) }
 }
 
