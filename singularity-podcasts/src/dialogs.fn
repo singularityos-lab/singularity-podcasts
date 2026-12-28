@@ -173,7 +173,7 @@ fn switchDownload(episode podcasts.Episode) void {
 
 fn fillChapters(pane chapterPane, id podcasts.EpisodeId) void {
     const episode = FindEpisode(id) else { return }
-    pane.group.Clear()
+    pane.group.EndRows()
     episode.Chapters.Each(fn(at i32, chapter podcasts.Chapter) void capture(pane, id) {
         discard at
         const start = chapter.Start
