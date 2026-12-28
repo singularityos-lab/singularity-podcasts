@@ -184,6 +184,7 @@ fn newestOf(list col.Vec<newEpisode>) i32 {
 
 fn refresh(card episodesCard) void {
     if !card.list.IsAlive() return
+    sit.ReleaseChildren(card.list)
     while true {
         const child = card.list.GetFirstChild() else { break }
         card.list.Remove(child)

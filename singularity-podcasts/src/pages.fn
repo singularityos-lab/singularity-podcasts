@@ -21,6 +21,7 @@ fn followEvent(event PlayerEvent) void {
 }
 
 fn clearChildren(box sit.Box) void {
+    sit.ReleaseChildren(box)
     while true {
         const child = box.GetFirstChild() else { break }
         box.Remove(child)
@@ -28,6 +29,7 @@ fn clearChildren(box sit.Box) void {
 }
 
 fn clearRows(list sit.ListBox) void {
+    sit.ReleaseChildren(list)
     while true {
         const child = list.GetFirstChild() else { break }
         list.Remove(child)
@@ -109,6 +111,7 @@ fn cardUrl(child sit.FlowBoxChild) String {
 
 fn renderGrid() void {
     const w = parts() else { return }
+    sit.ReleaseChildren(w.grid)
     while true {
         const child = w.grid.GetFirstChild() else { break }
         w.grid.Remove(child)
