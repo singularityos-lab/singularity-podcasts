@@ -1,0 +1,854 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-podcasts\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d Minute"
+msgid_plural "%d Minutes"
+msgstr[0] "%d minuto"
+msgstr[1] "%d minutos"
+
+#, c-format
+msgid "%d Show Imported"
+msgid_plural "%d Shows Imported"
+msgstr[0] "%d programa importado"
+msgstr[1] "%d programas importados"
+
+#, c-format
+msgid "%d episode"
+msgid_plural "%d episodes"
+msgstr[0] "%d episodio"
+msgstr[1] "%d episodios"
+
+#, c-format
+msgid "%d hr"
+msgid_plural "%d hr"
+msgstr[0] "%d hora"
+msgstr[1] "%d horas"
+
+#, c-format
+msgid "%d hr %d min"
+msgstr "%d h %d min"
+
+#, c-format
+msgid "%d min"
+msgid_plural "%d min"
+msgstr[0] "%d min"
+msgstr[1] "%d min"
+
+#, c-format
+msgid "%d new episode"
+msgid_plural "%d new episodes"
+msgstr[0] "%d episodio nuevo"
+msgstr[1] "%d episodios nuevos"
+
+#, c-format
+msgid "%d show could not be refreshed"
+msgid_plural "%d shows failed to refresh"
+msgstr[0] "No se pudo actualizar %d programa"
+msgstr[1] "No se pudieron actualizar %d programas"
+
+#, c-format
+msgid "%d show exported"
+msgid_plural "%d shows exported"
+msgstr[0] "%d programa exportado"
+msgstr[1] "%d programas exportados"
+
+#, c-format
+msgid "%d show imported"
+msgid_plural "%d shows imported"
+msgstr[0] "%d programa importado"
+msgstr[1] "%d programas importados"
+
+#, c-format
+msgid "%d unplayed"
+msgid_plural "%d unplayed"
+msgstr[0] "%d sin escuchar"
+msgstr[1] "%d sin escuchar"
+
+#, c-format
+msgid "%d unplayed episode"
+msgid_plural "%d unplayed episodes"
+msgstr[0] "%d episodio sin escuchar"
+msgstr[1] "%d episodios sin escuchar"
+
+#, c-format
+msgid "%s always plays at %s"
+msgstr "%s siempre se reproduce a %s"
+
+#, c-format
+msgid "%s is up to date"
+msgstr "%s está al día"
+
+#, c-format
+msgid "%s left"
+msgstr "%s se fue"
+
+#, c-format
+msgid "%s plays next"
+msgstr "%s es el siguiente"
+
+#, c-format
+msgid "%s uses the default speed"
+msgstr "%s usa la velocidad predeterminada"
+
+msgid "A feed address or a show name."
+msgstr "La dirección de una fuente o el nombre de un programa."
+
+msgid "About Podcasts"
+msgstr "Acerca de Pódcast"
+
+msgid "Add"
+msgstr "Añadir"
+
+msgid "Add Moment to a Note…"
+msgstr "Añadir momento a una nota…"
+
+msgid "Add Podcast"
+msgstr "Añadir pódcast"
+
+msgid "Add Podcast (Ctrl+N)"
+msgstr "Añadir pódcast (Ctrl+N)"
+
+msgid "Add Podcast…"
+msgstr "Añadir pódcast…"
+
+msgid "Add by Address"
+msgstr "Añadir por dirección"
+
+msgid "Add to Up Next"
+msgstr "Añadir a A continuación"
+
+msgid "Added to Up Next"
+msgstr "Añadido a A continuación"
+
+msgid "Adding the podcast…"
+msgstr "Añadiendo el pódcast…"
+
+msgid "Address copied"
+msgstr "Dirección copiada"
+
+msgid "Already subscribed to every show in this file."
+msgstr "Ya sigues todos los programas de este archivo."
+
+msgid "Back"
+msgstr "Atrás"
+
+#, c-format
+msgid "Back %d Seconds"
+msgstr "Retroceder %d segundos"
+
+msgid "Back 30 Seconds"
+msgstr "Retroceder 30 segundos"
+
+msgid "Bring your shows from another app with an OPML file"
+msgstr "Trae tus programas de otra aplicación con un archivo OPML"
+
+msgid "Browse the episodes of a show you follow"
+msgstr "Explora los episodios de un programa que sigues"
+
+msgid "Browse the shows you follow"
+msgstr "Explora los programas que sigues"
+
+msgid "Can't Add the Moment"
+msgstr "No se puede añadir el momento"
+
+msgid "Can't Add the Podcast"
+msgstr "No se puede añadir el pódcast"
+
+msgid "Can't Play the Episode"
+msgstr "No se puede reproducir el episodio"
+
+#, c-format
+msgid "Can't load the episode: %s"
+msgstr "No se puede cargar el episodio: %s"
+
+msgid "Cancel Download"
+msgstr "Cancelar descarga"
+
+msgid "Cancel Sleep Timer"
+msgstr "Cancelar temporizador de apagado"
+
+#, c-format
+msgid "Chapter %d"
+msgstr "Capítulo %d"
+
+#, c-format
+msgid "Chapter: %s"
+msgstr "Capítulo: %s"
+
+msgid "Chapters"
+msgstr "Capítulos"
+
+msgid "Clear"
+msgstr "Borrar"
+
+msgid "Clear Search"
+msgstr "Borrar búsqueda"
+
+msgid "Clear Up Next"
+msgstr "Vaciar A continuación"
+
+msgid "Clear Up Next?"
+msgstr "¿Vaciar A continuación?"
+
+msgid "Close Window"
+msgstr "Cerrar ventana"
+
+msgid "Copy Audio Address"
+msgstr "Copiar dirección del audio"
+
+msgid "Copy Feed Address"
+msgstr "Copiar dirección de la fuente"
+
+msgid "Could Not Export"
+msgstr "No se pudo exportar"
+
+msgid "Could Not Import"
+msgstr "No se pudo importar"
+
+msgid "Could Not Refresh"
+msgstr "No se pudo actualizar"
+
+#, c-format
+msgid "Could Not Refresh %s"
+msgstr "No se pudo actualizar %s"
+
+#, c-format
+msgid "Couldn't add these shows:\n%s"
+msgstr "No se pudieron añadir estos programas:\n%s"
+
+msgid "Couldn't connect the audio effects."
+msgstr "No se pudieron conectar los efectos de audio."
+
+msgid "Couldn't open the episode."
+msgstr "No se pudo abrir el episodio."
+
+msgid "Couldn't open the file."
+msgstr "No se pudo abrir el archivo."
+
+msgid "Couldn't reach the server."
+msgstr "No se pudo contactar con el servidor."
+
+msgid "Couldn't read the feed."
+msgstr "No se pudo leer la fuente."
+
+msgid "Couldn't save the episode."
+msgstr "No se pudo guardar el episodio."
+
+msgid "Custom…"
+msgstr "Personalizado…"
+
+#, c-format
+msgid "Default (%s)"
+msgstr "Predeterminado (%s)"
+
+msgid "Default (Off)"
+msgstr "Predeterminado (desactivado)"
+
+msgid "Default (On)"
+msgstr "Predeterminado (activado)"
+
+msgid "Default follows the Podcasts settings. Trim Silence plays the show in mono."
+msgstr "Predeterminado sigue los ajustes de Pódcast. Recortar silencios reproduce el programa en mono."
+
+msgid "Delete Download"
+msgstr "Eliminar descarga"
+
+msgid "Details"
+msgstr "Detalles"
+
+msgid "Directory search by the Apple Podcasts directory"
+msgstr "Búsqueda en el directorio de Apple Podcasts"
+
+msgid "Discover"
+msgstr "Descubrir"
+
+msgid "Download"
+msgstr "Descargar"
+
+#, c-format
+msgid "Download failed: %s"
+msgstr "Error en la descarga: %s"
+
+msgid "Downloaded"
+msgstr "Descargado"
+
+#, c-format
+msgid "Downloaded %s"
+msgstr "%s descargado"
+
+msgid "Downloading"
+msgstr "Descargando"
+
+#, c-format
+msgid "Downloading %s"
+msgstr "Descargando %s"
+
+msgid "Downloads"
+msgstr "Descargas"
+
+msgid "Drag to reorder"
+msgstr "Arrastra para reordenar"
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Empties Up Next. Episodes stay in their shows."
+msgstr "Vacía la cola. Los episodios siguen en sus programas."
+
+msgid "End of Chapter"
+msgstr "Fin del capítulo"
+
+msgid "End of Episode"
+msgstr "Fin del episodio"
+
+msgid "End of chapter"
+msgstr "Fin del capítulo"
+
+msgid "End of episode"
+msgstr "Fin del episodio"
+
+msgid "Episode removed from the library"
+msgstr "Episodio quitado de la biblioteca"
+
+msgid "Episodes play one after another. Drag them to change the order."
+msgstr "Los episodios se reproducen uno tras otro. Arrástralos para cambiar el orden."
+
+msgid "Episodes saved on this computer, to listen without a connection"
+msgstr "Episodios guardados en este equipo, para escuchar sin conexión"
+
+msgid "Episodes you started and have not finished"
+msgstr "Episodios empezados y sin terminar"
+
+msgid "Everything is up to date"
+msgstr "Todo está al día"
+
+msgid "Export Subscriptions"
+msgstr "Exportar suscripciones"
+
+msgid "Export Subscriptions…"
+msgstr "Exportar suscripciones…"
+
+msgid "Faster"
+msgstr "Más rápido"
+
+msgid "Feed Address or Show Name"
+msgstr "Dirección de la fuente o nombre del programa"
+
+msgid "File"
+msgstr "Archivo"
+
+msgid "Find"
+msgstr "Buscar"
+
+msgid "Find New Podcasts"
+msgstr "Encuentra pódcast nuevos"
+
+msgid "Find an episode to download"
+msgstr "Encuentra un episodio para descargar"
+
+msgid "Find new podcasts in the directory"
+msgstr "Encuentra pódcast nuevos en el directorio"
+
+#, c-format
+msgid "Finished %s"
+msgstr "%s terminado"
+
+msgid "Follow a show with its feed address"
+msgstr "Sigue un programa con la dirección de su fuente"
+
+msgid "Follow shows and resume where you stopped"
+msgstr "Sigue programas y retoma donde lo dejaste"
+
+msgid "Follow shows and resume where you stopped."
+msgstr "Sigue programas y retoma donde lo dejaste."
+
+#, c-format
+msgid "Forward %d Seconds"
+msgstr "Avanzar %d segundos"
+
+msgid "Forward 30 Seconds"
+msgstr "Avanzar 30 segundos"
+
+msgid "GNU General Public License, version 3 only"
+msgstr "Licencia Pública General de GNU, solo versión 3"
+
+msgid "Go to Show"
+msgstr "Ir al programa"
+
+msgid "Help"
+msgstr "Ayuda"
+
+msgid "Import Subscriptions"
+msgstr "Importar suscripciones"
+
+msgid "Import Subscriptions…"
+msgstr "Importar suscripciones…"
+
+#, c-format
+msgid "Importing %d of %d…"
+msgstr "Importando %d de %d…"
+
+msgid "In Progress"
+msgstr "En curso"
+
+msgid "Invalid web address."
+msgstr "Dirección web no válida."
+
+msgid "Look for new episodes of your shows"
+msgstr "Buscar episodios nuevos de tus programas"
+
+msgid "Look up shows by name, topic or host"
+msgstr "Busca programas por nombre, tema o presentador"
+
+msgid "Looking for new episodes…"
+msgstr "Buscando episodios nuevos…"
+
+msgid "Mark All as Played"
+msgstr "Marcar todo como escuchado"
+
+msgid "Mark as Played"
+msgstr "Marcar como escuchado"
+
+msgid "Mark as Unplayed"
+msgstr "Marcar como no escuchado"
+
+msgid "Minutes"
+msgstr "Minutos"
+
+#, c-format
+msgid "Moment added to %s"
+msgstr "Momento añadido a %s"
+
+msgid "Moment added to a new note"
+msgstr "Momento añadido a una nota nueva"
+
+msgid "More"
+msgstr "Más"
+
+msgid "Move Down"
+msgstr "Bajar"
+
+msgid "Move Up"
+msgstr "Subir"
+
+msgid "Move to Top"
+msgstr "Mover al principio"
+
+msgid "New Episodes"
+msgstr "Episodios nuevos"
+
+msgid "Next Chapter"
+msgstr "Capítulo siguiente"
+
+msgid "Next in Up Next"
+msgstr "Siguiente de la cola"
+
+msgid "No Downloads"
+msgstr "No hay descargas"
+
+msgid "No Episodes Yet"
+msgstr "Aún no hay episodios"
+
+msgid "No Podcasts Found"
+msgstr "No se encontraron pódcast"
+
+msgid "No Results"
+msgstr "Sin resultados"
+
+msgid "No audio playback: the GStreamer playbin element is missing."
+msgstr "Sin reproducción de audio: falta el elemento playbin de GStreamer."
+
+msgid "No downloaded episodes."
+msgstr "No hay episodios descargados."
+
+msgid "No episodes in progress."
+msgstr "No hay episodios en curso."
+
+msgid "No episodes yet."
+msgstr "Aún no hay episodios."
+
+msgid "No matching episodes."
+msgstr "Ningún episodio coincide."
+
+msgid "No new episodes."
+msgstr "No hay episodios nuevos."
+
+msgid "Normal Speed"
+msgstr "Velocidad normal"
+
+msgid "Nothing Up Next"
+msgstr "Nada a continuación"
+
+#, c-format
+msgid "Nothing at this address (HTTP %u)."
+msgstr "No hay nada en esta dirección (HTTP %u)."
+
+msgid "Nothing in Progress"
+msgstr "Nada en curso"
+
+#, c-format
+msgid "Nothing matches “%s”. Add the show by its feed address instead."
+msgstr "Nada coincide con «%s». Añade el programa con la dirección de su fuente."
+
+msgid "Nothing to Export"
+msgstr "Nada que exportar"
+
+msgid "Nothing to Import"
+msgstr "Nada que importar"
+
+msgid "OPML Files"
+msgstr "Archivos OPML"
+
+msgid "Off"
+msgstr "Desactivado"
+
+msgid "Offline."
+msgstr "Sin conexión."
+
+msgid "Offline. Download episodes to play them without a connection."
+msgstr "Sin conexión. Descarga episodios para escucharlos sin conexión."
+
+msgid "Offline. Downloaded episodes still play."
+msgstr "Sin conexión. Los episodios descargados se pueden reproducir."
+
+msgid "On"
+msgstr "Activado"
+
+msgid "Only for This Show"
+msgstr "Solo para este programa"
+
+msgid "Open"
+msgstr "Abrir"
+
+msgid "Open Episode Page"
+msgstr "Abrir la página del episodio"
+
+msgid "Open Website"
+msgstr "Abrir sitio web"
+
+msgid "Pause"
+msgstr "Pausar"
+
+msgid "Pick an episode from a show you follow"
+msgstr "Elige un episodio de un programa que sigues"
+
+msgid "Pick the latest episodes of your shows"
+msgstr "Elige los últimos episodios de tus programas"
+
+msgid "Play"
+msgstr "Reproducir"
+
+#, c-format
+msgid "Play %s"
+msgstr "Reproducir %s"
+
+msgid "Play Latest"
+msgstr "Reproducir el último"
+
+msgid "Play Next"
+msgstr "Reproducir a continuación"
+
+msgid "Play or Pause"
+msgstr "Reproducir o pausar"
+
+msgid "Playback"
+msgstr "Reproducción"
+
+msgid "Playback Settings"
+msgstr "Ajustes de reproducción"
+
+msgid "Playback Speed"
+msgstr "Velocidad de reproducción"
+
+msgid "Playback fades out over the last 30 seconds and then stops."
+msgstr "El volumen baja durante los últimos 30 segundos y luego se detiene."
+
+msgid "Played"
+msgstr "Escuchado"
+
+msgid "Podcast"
+msgstr "Pódcast"
+
+msgid "Podcasts"
+msgstr "Pódcast"
+
+msgid "Position"
+msgstr "Posición"
+
+msgid "Previous Chapter"
+msgstr "Capítulo anterior"
+
+msgid "Queue episodes with Add to Up Next or Play Next."
+msgstr "Pon episodios en cola con Añadir a A continuación o Reproducir a continuación."
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Read More"
+msgstr "Leer más"
+
+msgid "Refresh"
+msgstr "Actualizar"
+
+msgid "Refresh (Ctrl+R)"
+msgstr "Actualizar (Ctrl+R)"
+
+msgid "Refresh Show"
+msgstr "Actualizar programa"
+
+msgid "Remove from Up Next"
+msgstr "Quitar de A continuación"
+
+msgid "Removes the show, its progress and its downloads."
+msgstr "Elimina el programa, su progreso y sus descargas."
+
+msgid "Results from the Apple Podcasts directory"
+msgstr "Resultados del directorio de Apple Podcasts"
+
+msgid "Resume"
+msgstr "Reanudar"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Search Episodes"
+msgstr "Buscar episodios"
+
+msgid "Search Is Not Available"
+msgstr "La búsqueda no está disponible"
+
+msgid "Search Shows"
+msgstr "Buscar programas"
+
+msgid "Search by name, topic or host."
+msgstr "Busca por nombre, tema o presentador."
+
+msgid "Search the Directory"
+msgstr "Buscar en el directorio"
+
+msgid "Search the directory or enter a feed address"
+msgstr "Busca en el directorio o introduce la dirección de una fuente"
+
+#, c-format
+msgid "Searches the podcast directory for “%s”"
+msgstr "Busca «%s» en el directorio de pódcast"
+
+msgid "Searching"
+msgstr "Buscando"
+
+#, c-format
+msgid "Server error (HTTP %u)."
+msgstr "Error del servidor (HTTP %u)."
+
+msgid "Server not found. Check the address and your connection."
+msgstr "Servidor no encontrado. Comprueba la dirección y tu conexión."
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Share…"
+msgstr "Compartir…"
+
+#, c-format
+msgid "Show %d More Episode"
+msgid_plural "Show %d More Episodes"
+msgstr[0] "Mostrar %d episodio más"
+msgstr[1] "Mostrar %d episodios más"
+
+msgid "Show Less"
+msgstr "Mostrar menos"
+
+msgid "Show Playback Settings…"
+msgstr "Mostrar ajustes de reproducción…"
+
+msgid "Show Sidebar"
+msgstr "Mostrar barra lateral"
+
+msgid "Show the new episodes of your shows"
+msgstr "Muestra los episodios nuevos de tus programas"
+
+msgid "Shows"
+msgstr "Programas"
+
+msgid "Skip Back 10 Seconds"
+msgstr "Retroceder 10 segundos"
+
+msgid "Skip Forward 30 Seconds"
+msgstr "Avanzar 30 segundos"
+
+msgid "Sleep Timer"
+msgstr "Temporizador de apagado"
+
+msgid "Sleep Timer…"
+msgstr "Temporizador de apagado…"
+
+msgid "Slower"
+msgstr "Más lento"
+
+msgid "Speed"
+msgstr "Velocidad"
+
+#, c-format
+msgid "Speed %s"
+msgstr "Velocidad %s"
+
+msgid "Start"
+msgstr "Iniciar"
+
+msgid "Start something new to listen to"
+msgstr "Empieza a escuchar algo nuevo"
+
+msgid "Stop"
+msgstr "Detener"
+
+msgid "Stop After"
+msgstr "Detener después de"
+
+#, c-format
+msgid "Stops in %s"
+msgstr "Se detiene en %s"
+
+msgid "Subscribe"
+msgstr "Suscribirse"
+
+msgid "Subscribe to some shows first."
+msgstr "Suscríbete primero a algún programa."
+
+#, c-format
+msgid "Subscribed to %s"
+msgstr "Suscrito a %s"
+
+#, c-format
+msgid "Subscribes to the feed at %s"
+msgstr "Se suscribe a la fuente en %s"
+
+#, c-format
+msgid "The GStreamer element %s is missing."
+msgstr "Falta el elemento de GStreamer %s."
+
+msgid "The chapters file is not valid."
+msgstr "El archivo de capítulos no es válido."
+
+msgid "The chapters file is too large."
+msgstr "El archivo de capítulos es demasiado grande."
+
+msgid "The episode address is not valid."
+msgstr "La dirección del episodio no es válida."
+
+msgid "The feed is empty."
+msgstr "La fuente está vacía."
+
+msgid "The file does not contain any podcast feeds."
+msgstr "El archivo no contiene fuentes de pódcast."
+
+msgid "The file is not a valid OPML document."
+msgstr "El archivo no es un documento OPML válido."
+
+#, c-format
+msgid "The last refresh failed: %s"
+msgstr "La última actualización falló: %s"
+
+msgid "The latest episodes of all your shows"
+msgstr "Los últimos episodios de todos tus programas"
+
+msgid "The secure connection to the server failed."
+msgstr "Falló la conexión segura con el servidor."
+
+#, c-format
+msgid "The server refused access (HTTP %u)."
+msgstr "El servidor rechazó el acceso (HTTP %u)."
+
+msgid "The server returned an empty file."
+msgstr "El servidor devolvió un archivo vacío."
+
+msgid "The server timed out."
+msgstr "El servidor no respondió a tiempo."
+
+msgid "This address is not a podcast feed."
+msgstr "Esta dirección no es la fuente de un pódcast."
+
+#, c-format
+msgid "This episode cannot be played: %s"
+msgstr "Este episodio no se puede reproducir: %s"
+
+msgid "This episode has no description."
+msgstr "Este episodio no tiene descripción."
+
+msgid "Today"
+msgstr "Hoy"
+
+msgid "Trim Silence"
+msgstr "Recortar silencios"
+
+msgid "Trim Silence is off"
+msgstr "Recortar silencios está desactivado"
+
+msgid "Trim Silence is on"
+msgstr "Recortar silencios está activado"
+
+msgid "Try Again"
+msgstr "Reintentar"
+
+msgid "Under a minute"
+msgstr "Menos de un minuto"
+
+msgid "Unexpected reply from the search service."
+msgstr "Respuesta inesperada del servicio de búsqueda."
+
+msgid "Unsubscribe"
+msgstr "Cancelar suscripción"
+
+#, c-format
+msgid "Unsubscribe from %s?"
+msgstr "¿Cancelar la suscripción a %s?"
+
+msgid "Untitled Episode"
+msgstr "Episodio sin título"
+
+msgid "Untitled Podcast"
+msgstr "Pódcast sin título"
+
+msgid "Up Next"
+msgstr "A continuación"
+
+#, c-format
+msgid "Up next: %s"
+msgstr "A continuación: %s"
+
+#, c-format
+msgid "Updated %s"
+msgstr "Actualizado %s"
+
+msgid "View"
+msgstr "Ver"
+
+msgid "Voice Boost"
+msgstr "Realzar la voz"
+
+msgid "Voice Boost is off"
+msgstr "Realzar la voz está desactivado"
+
+msgid "Voice Boost is on"
+msgstr "Realzar la voz está activado"
+
+msgid "Waiting"
+msgstr "Esperando"
+
+msgid "Website"
+msgstr "Sitio web"
+
+msgid "Yesterday"
+msgstr "Ayer"
+
+msgid "You Are Offline"
+msgstr "No tienes conexión"
+
+msgid "Your Shows"
+msgstr "Tus programas"
